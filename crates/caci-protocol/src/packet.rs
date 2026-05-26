@@ -60,59 +60,73 @@ impl core::fmt::Debug for Le16 {
 // Packet type discriminant (bytes 0-1 of every packet, LE u16)
 // ---------------------------------------------------------------------------
 
-/// Every packet on the wire starts with these two bytes (LE u16).
-/// High bit (0x8000) distinguishes responses from requests.
-#[repr(u16)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PacketType {
-    // -- Requests: key-only (KeyPacket) --
-    Get = 0x0000,
-    Has = 0x0001,
-    Delete = 0x0002,
+/// Define a `#[repr(u16)]` enum with an auto-generated `from_u16` method.
+macro_rules! u16_enum {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $Name:ident {
+            $(
+                $(#[$vmeta:meta])*
+                $Variant:ident = $val:expr
+            ),+ $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[repr(u16)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        $vis enum $Name {
+            $(
+                $(#[$vmeta])*
+                $Variant = $val,
+            )+
+        }
 
-    // -- Requests: key + ref (KeyRefPacket) --
-    Put = 0x0100,
+        impl $Name {
+            pub fn from_u16(v: u16) -> Option<$Name> {
+                match v {
+                    $( $val => Some(Self::$Variant), )+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
 
-    // -- Requests: key + data buf (KeyDataPacket) --
-    PutData = 0x0101,
+u16_enum! {
+    /// Every packet on the wire starts with these two bytes (LE u16).
+    /// High bit (0x8000) distinguishes responses from requests.
+    pub enum PacketType {
+        // -- Requests: key-only (KeyPacket) --
+        Get = 0x0000,
+        Has = 0x0001,
+        Delete = 0x0002,
 
-    // -- Requests: ref-only (RefPacket) --
-    Store = 0x0200,
+        // -- Requests: key + ref (KeyRefPacket) --
+        Put = 0x0100,
 
-    // -- Requests: data buf only (DataPacket) --
-    StoreData = 0x0201,
+        // -- Requests: key + data buf (KeyDataPacket) --
+        PutData = 0x0101,
 
-    // -- Responses: status (TypeOnly / ErrPacket) --
-    Ok = 0x8000,
-    NotFound = 0x8001,
-    Err = 0x8002,
+        // -- Requests: ref-only (RefPacket) --
+        Store = 0x0200,
 
-    // -- Responses: ref (RefPacket) --
-    Data = 0x8100,
+        // -- Requests: data buf only (DataPacket) --
+        StoreData = 0x0201,
 
-    // -- Responses: data buf (DataPacket) --
-    DataBuf = 0x8101,
+        // -- Responses: status (TypeOnly / ErrPacket) --
+        Ok = 0x8000,
+        NotFound = 0x8001,
+        Err = 0x8002,
+
+        // -- Responses: ref (RefPacket) --
+        Data = 0x8100,
+
+        // -- Responses: data buf (DataPacket) --
+        DataBuf = 0x8101,
+    }
 }
 
 impl PacketType {
-    pub fn from_u16(v: u16) -> Option<PacketType> {
-        match v {
-            0x0000 => Some(Self::Get),
-            0x0001 => Some(Self::Has),
-            0x0002 => Some(Self::Delete),
-            0x0100 => Some(Self::Put),
-            0x0101 => Some(Self::PutData),
-            0x0200 => Some(Self::Store),
-            0x0201 => Some(Self::StoreData),
-            0x8000 => Some(Self::Ok),
-            0x8001 => Some(Self::NotFound),
-            0x8002 => Some(Self::Err),
-            0x8100 => Some(Self::Data),
-            0x8101 => Some(Self::DataBuf),
-            _ => None,
-        }
-    }
-
     /// Read the type from the first two bytes of a buffer (little-endian).
     pub fn from_le_bytes(buf: &[u8]) -> Option<PacketType> {
         if buf.len() < 2 {

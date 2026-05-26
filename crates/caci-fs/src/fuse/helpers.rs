@@ -1,6 +1,8 @@
-//! FUSE helper types and conversion functions for fuse-backend-rs.
+//! FUSE helper types and conversion functions for fuser.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use fuser::{FileAttr, FileType};
 
 use crate::generated::caci::fs as schema;
 use caci_store::Key;
@@ -12,77 +14,81 @@ pub struct OpenFile {
     pub key: Key,
     pub data: Option<Vec<u8>>,
     pub dirty: bool,
+    /// Passthrough backing ID — must be kept alive for the duration of the open.
+    /// When this is dropped, the kernel releases its reference to the backing file.
+    pub backing_id: Option<fuser::BackingId>,
 }
 
-/// Build a `libc::stat64` from a full inode FlatBuffer.
-pub fn inode_to_stat(ino: u64, inode: &schema::Inode<'_>) -> libc::stat64 {
-    let mode = inode.mode();
-    let size = inode.size() as i64;
-    let blocks = ((inode.size() + 511) / 512) as i64;
-    let atime = ns_to_timespec(inode.atime_ns());
-    let mtime = ns_to_timespec(inode.mtime_ns());
-    let ctime = ns_to_timespec(inode.ctime_ns());
-
-    let mut st: libc::stat64 = unsafe { std::mem::zeroed() };
-    st.st_ino = ino;
-    st.st_mode = mode;
-    st.st_nlink = inode.nlink() as u64;
-    st.st_uid = inode.uid();
-    st.st_gid = inode.gid();
-    st.st_size = size;
-    st.st_blocks = blocks;
-    st.st_blksize = BLOCK_SIZE as i64;
-    st.st_atime = atime.tv_sec;
-    st.st_atime_nsec = atime.tv_nsec;
-    st.st_mtime = mtime.tv_sec;
-    st.st_mtime_nsec = mtime.tv_nsec;
-    st.st_ctime = ctime.tv_sec;
-    st.st_ctime_nsec = ctime.tv_nsec;
-    st
+/// Build a `FileAttr` from a full inode FlatBuffer.
+pub fn inode_to_attr(ino: u64, inode: &schema::Inode<'_>) -> FileAttr {
+    let kind = mode_to_filetype(inode.mode());
+    let perm = (inode.mode() & 0o7777) as u16;
+    FileAttr {
+        ino: fuser::INodeNo(ino),
+        size: inode.size(),
+        blocks: (inode.size() + 511) / 512,
+        atime: ns_to_systime(inode.atime_ns()),
+        mtime: ns_to_systime(inode.mtime_ns()),
+        ctime: ns_to_systime(inode.ctime_ns()),
+        crtime: UNIX_EPOCH,
+        kind,
+        perm,
+        nlink: inode.nlink(),
+        uid: inode.uid(),
+        gid: inode.gid(),
+        rdev: 0,
+        blksize: BLOCK_SIZE,
+        flags: 0,
+    }
 }
 
-/// Build a `libc::stat64` from inline `DirEntry` metadata, avoiding a CAS
+/// Build a `FileAttr` from inline `DirEntry` metadata, avoiding a CAS
 /// read for the full inode blob.
-pub fn entry_to_stat(ino: u64, entry: &crate::tree::DirEntry) -> libc::stat64 {
-    let nlink: u64 = if mode_is_dir(entry.mode) { 2 } else { 1 };
-    let mtime = ns_to_timespec(entry.mtime_ns);
+pub fn entry_to_attr(ino: u64, entry: &crate::tree::DirEntry) -> FileAttr {
+    let nlink: u32 = if mode_is_dir(entry.mode) { 2 } else { 1 };
+    let kind = mode_to_filetype(entry.mode);
+    let perm = (entry.mode & 0o7777) as u16;
+    let mtime = ns_to_systime(entry.mtime_ns);
 
-    let mut st: libc::stat64 = unsafe { std::mem::zeroed() };
-    st.st_ino = ino;
-    st.st_mode = entry.mode;
-    st.st_nlink = nlink;
-    st.st_uid = entry.uid;
-    st.st_gid = entry.gid;
-    st.st_size = entry.size as i64;
-    st.st_blocks = ((entry.size + 511) / 512) as i64;
-    st.st_blksize = BLOCK_SIZE as i64;
-    st.st_atime = mtime.tv_sec;
-    st.st_atime_nsec = mtime.tv_nsec;
-    st.st_mtime = mtime.tv_sec;
-    st.st_mtime_nsec = mtime.tv_nsec;
-    st.st_ctime = mtime.tv_sec;
-    st.st_ctime_nsec = mtime.tv_nsec;
-    st
+    FileAttr {
+        ino: fuser::INodeNo(ino),
+        size: entry.size,
+        blocks: (entry.size + 511) / 512,
+        atime: mtime,
+        mtime,
+        ctime: mtime,
+        crtime: UNIX_EPOCH,
+        kind,
+        perm,
+        nlink,
+        uid: entry.uid,
+        gid: entry.gid,
+        rdev: 0,
+        blksize: BLOCK_SIZE,
+        flags: 0,
+    }
 }
 
-/// Build a minimal stat64 for a read-only virtual directory (root, .snapshots, snapshot roots).
-pub fn dir_stat(ino: u64, perm: u32) -> libc::stat64 {
-    let now = now_ns();
-    let ts = ns_to_timespec(now);
-    let mut st: libc::stat64 = unsafe { std::mem::zeroed() };
-    st.st_ino = ino;
-    st.st_mode = libc::S_IFDIR | perm;
-    st.st_nlink = 2;
-    st.st_uid = unsafe { libc::getuid() };
-    st.st_gid = unsafe { libc::getgid() };
-    st.st_blksize = BLOCK_SIZE as i64;
-    st.st_atime = ts.tv_sec;
-    st.st_atime_nsec = ts.tv_nsec;
-    st.st_mtime = ts.tv_sec;
-    st.st_mtime_nsec = ts.tv_nsec;
-    st.st_ctime = ts.tv_sec;
-    st.st_ctime_nsec = ts.tv_nsec;
-    st
+/// Build a minimal FileAttr for a read-only virtual directory (root, .snapshots, snapshot roots).
+pub fn dir_attr(ino: u64, perm: u16) -> FileAttr {
+    let now = SystemTime::now();
+    FileAttr {
+        ino: fuser::INodeNo(ino),
+        size: 0,
+        blocks: 0,
+        atime: now,
+        mtime: now,
+        ctime: now,
+        crtime: UNIX_EPOCH,
+        kind: FileType::Directory,
+        perm,
+        nlink: 2,
+        uid: unsafe { libc::getuid() },
+        gid: unsafe { libc::getgid() },
+        rdev: 0,
+        blksize: BLOCK_SIZE,
+        flags: 0,
+    }
 }
 
 pub fn mode_is_dir(mode: u32) -> bool {
@@ -93,12 +99,23 @@ pub fn mode_is_symlink(mode: u32) -> bool {
     (mode & libc::S_IFMT) == libc::S_IFLNK
 }
 
-/// Convert a schema FileType to a `libc::DT_*` constant for readdir.
-pub fn schema_to_dtype(ft: schema::FileType) -> u32 {
+/// Convert a mode to a fuser FileType.
+pub fn mode_to_filetype(mode: u32) -> FileType {
+    if mode_is_dir(mode) {
+        FileType::Directory
+    } else if mode_is_symlink(mode) {
+        FileType::Symlink
+    } else {
+        FileType::RegularFile
+    }
+}
+
+/// Convert a schema FileType to a fuser FileType for readdir.
+pub fn schema_to_filetype(ft: schema::FileType) -> FileType {
     match ft {
-        schema::FileType::Directory => libc::DT_DIR as u32,
-        schema::FileType::Symlink => libc::DT_LNK as u32,
-        _ => libc::DT_REG as u32,
+        schema::FileType::Directory => FileType::Directory,
+        schema::FileType::Symlink => FileType::Symlink,
+        _ => FileType::RegularFile,
     }
 }
 
@@ -113,11 +130,8 @@ pub fn mode_to_schema_filetype(mode: u32) -> schema::FileType {
     }
 }
 
-fn ns_to_timespec(ns: u64) -> libc::timespec {
-    libc::timespec {
-        tv_sec: (ns / 1_000_000_000) as i64,
-        tv_nsec: (ns % 1_000_000_000) as i64,
-    }
+fn ns_to_systime(ns: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_nanos(ns)
 }
 
 pub fn now_ns() -> u64 {

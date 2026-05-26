@@ -43,6 +43,22 @@ pub trait BlobStorePath: BlobStore {
     fn blob_path(&self, key: &Key) -> Option<std::path::PathBuf>;
 }
 
+/// Optional extension trait for stores that can provide a raw file descriptor
+/// to a blob's backing data. Used for FUSE passthrough when the store can
+/// deliver fds directly (e.g., via Unix socket SCM_RIGHTS).
+///
+/// This is more general than `BlobStorePath` — it works for remote stores
+/// that pass fds over Unix sockets, not just local filesystem stores.
+pub trait BlobStoreFd: BlobStore {
+    /// Get a file descriptor for a blob. The fd refers to the blob data and
+    /// can be passed to FUSE passthrough for zero-copy reads.
+    /// Returns (fd, size) or None if not available.
+    ///
+    /// The caller takes ownership of the fd and is responsible for closing it
+    /// (or passing ownership to the kernel via FUSE passthrough).
+    fn blob_fd(&self, key: &Key) -> Option<(std::os::unix::io::OwnedFd, u64)>;
+}
+
 /// Blanket impl: `Box<dyn BlobStore>` delegates to the inner store.
 impl<T: BlobStore + ?Sized> BlobStore for Box<T> {
     fn get(&self, key: &Key) -> Result<Option<Vec<u8>>> {

@@ -8,9 +8,8 @@ caci-store = { path = "../caci-store" }
 caci-store-file = { path = "../caci-store-file" }
 anyhow = "1"
 flatbuffers = "25"
-fuse-backend-rs = "0.14"
+fuser = "0.17"
 libc = "0.2"
-nix = { version = "0.30", features = ["fs"] }
 heed = "0.22"
 thiserror = "2"
 tracing = "0.1"

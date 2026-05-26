@@ -200,6 +200,23 @@ impl Config {
         Ok(Box::new(TieredStore::new(tiers, policy)))
     }
 
+    /// Build a passthrough store for FUSE zero-copy reads.
+    /// Returns a FileStore if the first file tier is configured, None otherwise.
+    pub fn build_passthrough_store(
+        &self,
+        base_dir: &Path,
+    ) -> anyhow::Result<Option<std::sync::Arc<dyn caci_store::BlobStorePath + Send + Sync>>> {
+        // Find the first file tier — it has blob files on local disk
+        for tier in &self.store.tiers {
+            if let TierConfig::File { path } = tier {
+                let full_path = base_dir.join(path);
+                let store = FileStore::new(&full_path)?;
+                return Ok(Some(std::sync::Arc::new(store)));
+            }
+        }
+        Ok(None)
+    }
+
     /// Resolve the metadata DB path relative to base_dir.
     pub fn metadata_path(&self, base_dir: &Path) -> PathBuf {
         base_dir.join(&self.metadata.path)

@@ -37,6 +37,9 @@ enum Command {
         /// Mount a specific root hash instead of HEAD
         #[arg(long)]
         root: Option<String>,
+        /// Expose the virtual .snapshots directory in the mount root
+        #[arg(long)]
+        snapshots_dir: bool,
     },
 
     /// Snapshot operations
@@ -123,6 +126,7 @@ fn main() -> anyhow::Result<()> {
             ref store_dir,
             ref mount_point,
             ref root,
+            snapshots_dir,
         } => {
             let config = load_config(&cli.config, store_dir)?;
             let (store, meta) = open_store(&config, store_dir)?;
@@ -147,7 +151,8 @@ fn main() -> anyhow::Result<()> {
                 tracing::info!("mounting at {}", mount_point.display());
             }
 
-            caci_fs::mount(store, None, meta, &mount_point, chunk_size, root_key)?;
+            let passthrough = config.build_passthrough_store(Path::new(store_dir))?;
+            caci_fs::mount(store, passthrough, None, meta, &mount_point, chunk_size, root_key, snapshots_dir)?;
         }
 
         Command::Snapshot { command } => match command {

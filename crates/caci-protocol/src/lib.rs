@@ -14,8 +14,9 @@ pub use packet::{
     DATA_BUF_MAX,
 };
 pub use refs::{
+    Compression, CompressedDirectRef, CompressedStreamRef,
     FdRef, FileRef, Key, Ref128, RefType, StreamRef, ref_direct, ref_direct_data,
-    REF_DIRECT_MAX_DATA, REF_FILE_MAX_PATH,
+    REF_COMPRESSED_DIRECT_MAX_DATA, REF_DIRECT_MAX_DATA, REF_FILE_MAX_PATH,
 };
 pub use transport::{CommandFrame, DataStreamHeader, parse_command_frame, parse_stream_packet};
 
@@ -279,5 +280,76 @@ mod tests {
     fn incomplete_buffer_returns_none() {
         let buf = [0x00; 10];
         assert!(parse(&buf).is_none());
+    }
+
+    #[test]
+    fn compressed_direct_ref_roundtrip() {
+        let compressed = [0xAA; 50];
+        let r = CompressedDirectRef::new(Compression::Zstd, 1024, &compressed);
+        assert_eq!(r[0], RefType::CompressedDirect as u8);
+        let parsed = CompressedDirectRef::from_ref(&r).unwrap();
+        assert_eq!(parsed.algorithm, Compression::Zstd);
+        assert_eq!(parsed.uncompressed_len, 1024);
+        assert_eq!(parsed.data, compressed);
+    }
+
+    #[test]
+    fn compressed_direct_ref_empty() {
+        let r = CompressedDirectRef::new(Compression::Zstd, 0, &[]);
+        let parsed = CompressedDirectRef::from_ref(&r).unwrap();
+        assert_eq!(parsed.uncompressed_len, 0);
+        assert!(parsed.data.is_empty());
+    }
+
+    #[test]
+    fn compressed_direct_ref_max() {
+        let data = [0xBB; REF_COMPRESSED_DIRECT_MAX_DATA];
+        let r = CompressedDirectRef::new(Compression::Zstd, 99999, &data);
+        let parsed = CompressedDirectRef::from_ref(&r).unwrap();
+        assert_eq!(parsed.data.len(), REF_COMPRESSED_DIRECT_MAX_DATA);
+        assert_eq!(parsed.uncompressed_len, 99999);
+    }
+
+    #[test]
+    #[should_panic(expected = "compressed direct ref data exceeds")]
+    fn compressed_direct_ref_too_large() {
+        let data = [0u8; REF_COMPRESSED_DIRECT_MAX_DATA + 1];
+        CompressedDirectRef::new(Compression::Zstd, 0, &data);
+    }
+
+    #[test]
+    fn compressed_stream_ref_roundtrip() {
+        let r = CompressedStreamRef::new(Compression::Zstd, 42, 5000, 10000);
+        assert_eq!(r[0], RefType::CompressedStream as u8);
+        let parsed = CompressedStreamRef::from_ref(&r).unwrap();
+        assert_eq!(parsed.algorithm, Compression::Zstd);
+        assert_eq!(parsed.ref_id(), 42);
+        assert_eq!(parsed.compressed_len(), 5000);
+        assert_eq!(parsed.uncompressed_len(), 10000);
+    }
+
+    #[test]
+    fn compressed_stream_ref_wrong_type() {
+        let r = StreamRef::new(42, 1000);
+        assert!(CompressedStreamRef::from_ref(&r).is_none());
+    }
+
+    #[test]
+    fn ref_type_discriminant_ranges() {
+        // Protocol-defined: 0x00-0x3F
+        assert!(RefType::is_protocol_defined(0x00)); // Direct
+        assert!(RefType::is_protocol_defined(0x10)); // CompressedDirect
+        assert!(RefType::is_protocol_defined(0x3F));
+        assert!(!RefType::is_protocol_defined(0x40));
+
+        // Registered: 0x40-0xBF
+        assert!(RefType::is_registered(0x40)); // File
+        assert!(RefType::is_registered(0x41)); // Stream
+        assert!(RefType::is_registered(0x42)); // Fd
+        assert!(RefType::is_registered(0x43)); // CompressedStream
+
+        // All new types parse
+        assert_eq!(RefType::from_byte(0x10), Some(RefType::CompressedDirect));
+        assert_eq!(RefType::from_byte(0x43), Some(RefType::CompressedStream));
     }
 }

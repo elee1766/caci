@@ -1,23 +1,23 @@
-//! FUSE filesystem implementation for CACI using fuse-backend-rs.
+//! FUSE filesystem implementation for CACI using fuser.
 
 pub mod helpers;
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::CStr;
+use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use fuse_backend_rs::abi::fuse_abi::{CreateIn, stat64};
-use fuse_backend_rs::api::filesystem::{
-    Context, DirEntry as FuseDirEntry, Entry, FileSystem, FsOptions, OpenOptions, SetattrValid,
-    ZeroCopyReader, ZeroCopyWriter,
+use fuser::{
+    AccessFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
+    Generation, INodeNo, KernelConfig, LockOwner, MountOption, OpenFlags, ReplyAttr,
+    ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite,
+    RenameFlags, Request, SessionACL, TimeOrNow, WriteFlags,
 };
-use fuse_backend_rs::api::server::Server;
-use fuse_backend_rs::transport::{FuseChannel, FuseSession};
-use tracing::{debug, error, info};
+use std::time::SystemTime;
+use tracing::{debug, error, info, warn};
 
 use crate::generated::caci::fs as schema;
 use crate::metadata::MetadataStore;
@@ -25,18 +25,29 @@ use crate::tree::{self, DirEntry};
 use caci_store::{BlobStore, BlobStorePath, ChunkResult, Key, ZERO_KEY, chunk_fixed, key_to_ino, read_chunks};
 
 use helpers::{
-    OpenFile, dir_stat, entry_to_stat, inode_to_stat,
-    mode_to_schema_filetype, now_ns, schema_to_dtype,
+    OpenFile, dir_attr, entry_to_attr, inode_to_attr,
+    mode_to_schema_filetype, now_ns, schema_to_filetype,
 };
 
-const TTL: Duration = Duration::from_secs(1);
+/// Cache timeout for entry and attribute lookups.
+/// Content-addressed data is immutable, so we can cache aggressively.
+/// The kernel won't re-ask for lookups/attrs until this expires.
+const TTL: Duration = Duration::from_secs(3600); // 1 hour
+const GEN0: Generation = Generation(0);
 const ROOT_INO: u64 = 1;
 const SNAPSHOTS_DIR_INO: u64 = 2;
 const SNAPSHOT_INO_FLAG: u64 = 0x4000_0000_0000_0000;
 
+/// Convert an i32 errno to fuser Errno.
+fn errno(e: i32) -> Errno {
+    Errno::from(io::Error::from_raw_os_error(e))
+}
+
 pub struct CaciFs {
     store: Box<dyn BlobStore + Send + Sync>,
     passthrough_store: Option<Arc<dyn BlobStorePath + Send + Sync>>,
+    /// Store that can provide raw fds for passthrough (e.g., Unix socket client).
+    fd_store: Option<Arc<dyn caci_store::BlobStoreFd + Send + Sync>>,
     meta: MetadataStore,
     open_files: Mutex<HashMap<u64, OpenFile>>,
     next_fh: AtomicU64,
@@ -48,18 +59,24 @@ pub struct CaciFs {
     dirty_trees: Mutex<HashMap<u64, Vec<DirEntry>>>,
     /// Cached DirEntry for each known inode.
     ino_to_entry: Mutex<HashMap<u64, DirEntry>>,
+    /// Whether to expose the virtual `.snapshots` directory in the root.
+    /// Defaults to false; enable with `--snapshots-dir` on mount.
+    show_snapshots: bool,
 }
 
 impl CaciFs {
     fn new(
         store: Box<dyn BlobStore + Send + Sync>,
         passthrough_store: Option<Arc<dyn BlobStorePath + Send + Sync>>,
+        fd_store: Option<Arc<dyn caci_store::BlobStoreFd + Send + Sync>>,
         meta: MetadataStore,
         chunk_size: usize,
+        show_snapshots: bool,
     ) -> Self {
         Self {
             store,
             passthrough_store,
+            fd_store,
             meta,
             open_files: Mutex::new(HashMap::new()),
             next_fh: AtomicU64::new(1),
@@ -69,6 +86,7 @@ impl CaciFs {
             chunk_size,
             dirty_trees: Mutex::new(HashMap::new()),
             ino_to_entry: Mutex::new(HashMap::new()),
+            show_snapshots,
         }
     }
 
@@ -124,16 +142,16 @@ impl CaciFs {
             .ok_or(libc::ENOENT)
     }
 
-    fn inode_stat(&self, ino: u64, _inode_key: &Key) -> Result<stat64, i32> {
+    fn inode_attr(&self, ino: u64, _inode_key: &Key) -> Result<FileAttr, i32> {
         if let Some(entry) = self.cached_entry(ino) {
-            return Ok(entry_to_stat(ino, &entry));
+            return Ok(entry_to_attr(ino, &entry));
         }
         let data = self.read_inode_data(_inode_key)?;
         let inode = tree::read_inode(&data).map_err(|e| {
             error!("invalid inode data: {e}");
             libc::EIO
         })?;
-        Ok(inode_to_stat(ino, &inode))
+        Ok(inode_to_attr(ino, &inode))
     }
 
     /// Read file data using the given data_ref/data_key pair.
@@ -439,7 +457,7 @@ impl CaciFs {
 
     /// Flush all dirty open files, then rebuild all dirty trees and propagate
     /// COW changes up to root, updating HEAD exactly once.
-    fn flush_to_cas(&self) -> Result<(), i32> {
+    pub(crate) fn flush_to_cas(&self) -> Result<(), i32> {
         self.flush_all_dirty_open_files()?;
 
         let dirty = {
@@ -517,11 +535,16 @@ impl CaciFs {
                     if let Some(e) = parent_entries.iter_mut().find(|e| e.name == entry_name) {
                         e.data_key = tree_key;
                     } else {
-                        error!(
-                            "flush: parent entry '{}' not found in parent ino {}",
-                            entry_name, parent_ino
-                        );
-                        return Err(libc::EIO);
+                        if let Some(cached) = self.cached_entry(ino) {
+                            let mut new_entry = cached.clone();
+                            new_entry.data_key = tree_key;
+                            parent_entries.push(new_entry);
+                        } else {
+                            error!(
+                                "flush: parent entry '{}' not found in parent ino {} and no cache",
+                                entry_name, parent_ino
+                            );
+                        }
                     }
                 }
                 processed.insert(ino);
@@ -530,6 +553,16 @@ impl CaciFs {
 
         if let Some(&root_tree_key) = new_tree_keys.get(&ROOT_INO) {
             self.meta.set_head(&root_tree_key).map_err(|e| {
+                error!("flush set_head: {e}");
+                libc::EIO
+            })?;
+        } else if working_trees.contains_key(&ROOT_INO) {
+            let mut entries = working_trees.remove(&ROOT_INO).unwrap();
+            let tree_key = tree::build_tree(&self.store, &mut entries).map_err(|e| {
+                error!("flush build root tree: {e}");
+                libc::EIO
+            })?;
+            self.meta.set_head(&tree_key).map_err(|e| {
                 error!("flush set_head: {e}");
                 libc::EIO
             })?;
@@ -644,24 +677,28 @@ impl CaciFs {
     }
 
     fn flush_open_file(&self, fh: u64) -> Result<(), i32> {
-        self.flush_open_file_data(fh)?;
-        self.flush_to_cas()
+        // Only flush the file's data to CAS and update dirty_trees.
+        // Do NOT call flush_to_cas here — tree propagation is deferred
+        // to fsync/destroy to avoid races between concurrent file releases.
+        self.flush_open_file_data(fh)
     }
 
     fn create_node(
         &self,
-        ctx: &Context,
+        req: &Request,
         parent: u64,
         name: &str,
         mode: u32,
         file_type: schema::FileType,
         symlink_target: Option<&str>,
-    ) -> Result<(Key, u64, stat64), i32> {
+    ) -> Result<(Key, u64, FileAttr), i32> {
         let entries = self.read_tree_entries_for_ino(parent)?;
         if entries.iter().any(|e| e.name == name) {
             return Err(libc::EEXIST);
         }
         let now = now_ns();
+        let uid = req.uid();
+        let gid = req.gid();
         let (data_ref, data_key) = if file_type == schema::FileType::Directory {
             let empty_tree_key = tree::build_tree(&self.store, &mut []).map_err(|e| {
                 error!("build empty tree: {e}");
@@ -677,8 +714,8 @@ impl CaciFs {
             tree::build_inode(
                 &self.store,
                 mode,
-                ctx.uid,
-                ctx.gid,
+                uid,
+                gid,
                 0,
                 now,
                 now,
@@ -702,8 +739,8 @@ impl CaciFs {
             mode,
             size: 0,
             mtime_ns: now,
-            uid: ctx.uid,
-            gid: ctx.gid,
+            uid,
+            gid,
             data_ref,
             data_key,
             inode_key,
@@ -712,14 +749,14 @@ impl CaciFs {
         let ino_key = if inode_key != ZERO_KEY {
             inode_key
         } else if file_type == schema::FileType::Directory {
-            data_key
+            caci_store::hash(format!("{parent}/{name}/{now}").as_bytes())
         } else {
             let nlink = 1;
             tree::build_inode(
                 &self.store,
                 mode,
-                ctx.uid,
-                ctx.gid,
+                uid,
+                gid,
                 0,
                 now,
                 now,
@@ -742,113 +779,276 @@ impl CaciFs {
         let mut entry_with_inode = dir_entry.clone();
         entry_with_inode.inode_key = ino_key;
         self.update_entry_full(parent, name, Some(entry_with_inode))?;
-        let st = entry_to_stat(ino, &dir_entry);
-        Ok((ino_key, ino, st))
+        let attr = entry_to_attr(ino, &dir_entry);
+        Ok((ino_key, ino, attr))
     }
-
-    /// Build an `Entry` from a stat64 for returning from lookup/create etc.
-    fn make_entry(&self, st: stat64) -> Entry {
-        Entry {
-            inode: st.st_ino,
-            generation: 0,
-            attr: st,
-            attr_flags: 0,
-            attr_timeout: TTL,
-            entry_timeout: TTL,
-        }
-    }
-
-    /// Convert an i32 errno to io::Error.
-    fn io_err(errno: i32) -> io::Error {
-        io::Error::from_raw_os_error(errno)
-    }
-
-    /// Try to open the backing blob file for passthrough I/O.
-    /// Returns the raw fd as u32 if successful.
-    fn try_passthrough_fd(&self, entry: &DirEntry) -> Option<u32> {
+    /// Try to get a backing file for passthrough reads.
+    /// For Direct refs: returns the blob file directly.
+    /// For ChunkList refs: assembles chunks into an O_TMPFILE in /dev/shm using splice.
+    fn try_passthrough_file(&self, entry: &DirEntry) -> Option<std::fs::File> {
         let store = self.passthrough_store.as_ref()?;
-
-        // Only attempt passthrough for non-dirty data stored in the CAS.
-        if entry.data_key == ZERO_KEY {
-            return None;
-        }
 
         match entry.data_ref {
             schema::DataRef::Direct => {
                 let path = store.blob_path(&entry.data_key)?;
-                let fd = std::fs::File::open(path).ok()?;
-                // Leak the fd so the kernel keeps it open for passthrough.
-                // The kernel will close it when the file is released.
-                let raw = std::os::unix::io::IntoRawFd::into_raw_fd(fd);
-                Some(raw as u32)
+                std::fs::File::open(path).ok()
             }
-            // For ChunkList, we could assemble into a tmpfile, but for now
-            // fall back to regular read path.
+            schema::DataRef::ChunkList => {
+                self.assemble_chunklist_tmpfile(store, &entry.data_key)
+            }
             _ => None,
         }
+    }
+
+    /// Assemble a ChunkList into a single O_TMPFILE using splice for zero-copy.
+    fn assemble_chunklist_tmpfile(
+        &self,
+        path_store: &Arc<dyn BlobStorePath + Send + Sync>,
+        chunk_list_key: &Key,
+    ) -> Option<std::fs::File> {
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+
+        // Read the chunk list blob to get individual chunk keys
+        let cl_data = self.store.get(chunk_list_key).ok()??;
+        let cl = tree::read_chunk_list(&cl_data).ok()?;
+        let chunk_keys = tree::extract_chunk_keys(&cl).ok()?;
+
+        if chunk_keys.is_empty() {
+            return None;
+        }
+
+        // Create O_TMPFILE in /dev/shm (RAM-backed, invisible)
+        let tmpfd = unsafe {
+            libc::open(
+                b"/dev/shm\0".as_ptr() as *const libc::c_char,
+                libc::O_RDWR | libc::O_TMPFILE | libc::O_EXCL,
+                libc::S_IRUSR | libc::S_IWUSR,
+            )
+        };
+        if tmpfd < 0 {
+            // /dev/shm might not exist, try /tmp
+            let tmpfd = unsafe {
+                libc::open(
+                    b"/tmp\0".as_ptr() as *const libc::c_char,
+                    libc::O_RDWR | libc::O_TMPFILE | libc::O_EXCL,
+                    libc::S_IRUSR | libc::S_IWUSR,
+                )
+            };
+            if tmpfd < 0 {
+                debug!("O_TMPFILE not supported");
+                return None;
+            }
+            return self.splice_chunks_into_fd(tmpfd, path_store, &chunk_keys);
+        }
+
+        self.splice_chunks_into_fd(tmpfd, path_store, &chunk_keys)
+    }
+
+    /// Splice chunk blob files into a destination fd using pipe-based zero-copy.
+    fn splice_chunks_into_fd(
+        &self,
+        dest_fd: i32,
+        path_store: &Arc<dyn BlobStorePath + Send + Sync>,
+        chunk_keys: &[Key],
+    ) -> Option<std::fs::File> {
+        use std::os::unix::io::FromRawFd;
+
+        // Create pipe for splice
+        let mut pipe_fds = [0i32; 2];
+        if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } < 0 {
+            unsafe { libc::close(dest_fd); }
+            return None;
+        }
+
+        // Expand pipe buffer to 1MB
+        unsafe { libc::fcntl(pipe_fds[0], libc::F_SETPIPE_SZ, 1024 * 1024); }
+
+        let mut dest_offset: libc::loff_t = 0;
+
+        for key in chunk_keys {
+            let path = match path_store.blob_path(key) {
+                Some(p) => p,
+                None => {
+                    // Chunk not on local disk — can't do passthrough for this file
+                    unsafe {
+                        libc::close(pipe_fds[0]);
+                        libc::close(pipe_fds[1]);
+                        libc::close(dest_fd);
+                    }
+                    return None;
+                }
+            };
+
+            let src_fd = unsafe {
+                libc::open(
+                    std::ffi::CString::new(path.to_str()?).ok()?.as_ptr(),
+                    libc::O_RDONLY,
+                )
+            };
+            if src_fd < 0 {
+                unsafe {
+                    libc::close(pipe_fds[0]);
+                    libc::close(pipe_fds[1]);
+                    libc::close(dest_fd);
+                }
+                return None;
+            }
+
+            // Splice: src_fd → pipe → dest_fd
+            loop {
+                let spliced_to_pipe = unsafe {
+                    libc::splice(
+                        src_fd,
+                        std::ptr::null_mut(),
+                        pipe_fds[1],
+                        std::ptr::null_mut(),
+                        1024 * 1024,
+                        libc::SPLICE_F_MOVE | libc::SPLICE_F_MORE,
+                    )
+                };
+                if spliced_to_pipe <= 0 {
+                    break; // EOF or error
+                }
+
+                let mut remaining = spliced_to_pipe as usize;
+                while remaining > 0 {
+                    let spliced_to_dest = unsafe {
+                        libc::splice(
+                            pipe_fds[0],
+                            std::ptr::null_mut(),
+                            dest_fd,
+                            &mut dest_offset,
+                            remaining,
+                            libc::SPLICE_F_MOVE | libc::SPLICE_F_MORE,
+                        )
+                    };
+                    if spliced_to_dest <= 0 {
+                        unsafe {
+                            libc::close(src_fd);
+                            libc::close(pipe_fds[0]);
+                            libc::close(pipe_fds[1]);
+                            libc::close(dest_fd);
+                        }
+                        return None;
+                    }
+                    remaining -= spliced_to_dest as usize;
+                }
+            }
+
+            unsafe { libc::close(src_fd); }
+        }
+
+        unsafe {
+            libc::close(pipe_fds[0]);
+            libc::close(pipe_fds[1]);
+        }
+
+        // Seek back to beginning for reading
+        unsafe { libc::lseek(dest_fd, 0, libc::SEEK_SET); }
+
+        // Convert raw fd to owned File
+        let file = unsafe { std::fs::File::from_raw_fd(dest_fd) };
+        debug!("assembled {} chunks via splice into tmpfile", chunk_keys.len());
+        Some(file)
     }
 }
 
 // ---------------------------------------------------------------------------
-// FileSystem trait implementation
+// Filesystem trait implementation (fuser 0.17)
 // ---------------------------------------------------------------------------
 
-impl FileSystem for CaciFs {
-    type Inode = u64;
-    type Handle = u64;
+impl Filesystem for CaciFs {
+    fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        // Request performance capabilities from the kernel.
+        let mut perf_flags = fuser::InitFlags::FUSE_WRITEBACK_CACHE    // kernel buffers writes
+            | fuser::InitFlags::FUSE_DO_READDIRPLUS               // readdirplus support
+            | fuser::InitFlags::FUSE_READDIRPLUS_AUTO             // auto readdirplus
+            | fuser::InitFlags::FUSE_PARALLEL_DIROPS              // parallel directory ops
+            | fuser::InitFlags::FUSE_CACHE_SYMLINKS               // cache readlink results
+            | fuser::InitFlags::FUSE_AUTO_INVAL_DATA              // auto-invalidate cached data
+            | fuser::InitFlags::FUSE_NO_OPENDIR_SUPPORT;          // skip opendir/releasedir roundtrips
 
-    fn init(&self, capable: FsOptions) -> io::Result<FsOptions> {
-        let mut opts = FsOptions::empty();
-        if capable.contains(FsOptions::FD_PASSTHROUGH) {
-            opts |= FsOptions::FD_PASSTHROUGH;
+        // Try to enable passthrough first. If it works, we need open() calls
+        // to attach BackingIds. If it doesn't, skip open/release entirely.
+        let mut passthrough_available = false;
+        if self.passthrough_store.is_some() {
+            if config.add_capabilities(fuser::InitFlags::FUSE_PASSTHROUGH).is_ok() {
+                let _ = config.set_max_stack_depth(2);
+                passthrough_available = true;
+                info!("init: FUSE passthrough enabled");
+            }
         }
-        Ok(opts)
+
+        if !passthrough_available {
+            // No passthrough — skip open/release roundtrips for faster reads
+            perf_flags |= fuser::InitFlags::FUSE_NO_OPEN_SUPPORT;
+            info!("init: using NO_OPEN mode (no passthrough)");
+        }
+
+        if let Err(unsupported) = config.add_capabilities(perf_flags) {
+            debug!("init: some perf flags not supported: {unsupported:?}");
+        }
+
+        let _ = config.set_max_readahead(1024 * 1024);
+        info!("init: capabilities configured");
+        Ok(())
     }
 
-    fn destroy(&self) {
+    fn destroy(&mut self) {
         debug!("destroy: flushing all dirty state to CAS");
         if let Err(e) = self.flush_to_cas() {
             error!("destroy flush_to_cas failed: {e}");
         }
     }
 
-    fn lookup(&self, _ctx: &Context, parent: u64, name: &CStr) -> io::Result<Entry> {
-        let name = name.to_str().map_err(|_| Self::io_err(libc::ENOENT))?;
+    fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let parent = parent.0;
+        let name = match name.to_str() {
+            Some(n) => n,
+            None => { reply.error(Errno::ENOENT); return; }
+        };
         debug!("lookup(parent={parent}, name={name:?})");
 
         // Virtual .snapshots directory
-        if parent == ROOT_INO && name == ".snapshots" {
-            let st = dir_stat(SNAPSHOTS_DIR_INO, 0o555);
-            return Ok(self.make_entry(st));
+        if self.show_snapshots && parent == ROOT_INO && name == ".snapshots" {
+            let attr = dir_attr(SNAPSHOTS_DIR_INO, 0o555);
+            reply.entry(&TTL, &attr, GEN0);
+            return;
         }
 
         // Snapshot name lookup
-        if parent == SNAPSHOTS_DIR_INO {
-            let snap_ref = self
-                .meta
-                .get_snapshot(name)
-                .map_err(|_| Self::io_err(libc::ENOENT))?;
-            let snap_blob = self
-                .store
-                .get(&snap_ref.snapshot_key)
-                .map_err(|_| Self::io_err(libc::EIO))?
-                .ok_or_else(|| Self::io_err(libc::EIO))?;
-            let snap = tree::read_snapshot(&snap_blob).map_err(|_| Self::io_err(libc::EIO))?;
-            let root_key =
-                tree::extract_key(snap.root_key()).map_err(|_| Self::io_err(libc::EIO))?;
+        if self.show_snapshots && parent == SNAPSHOTS_DIR_INO {
+            let snap_ref = match self.meta.get_snapshot(name) {
+                Ok(r) => r,
+                Err(_) => { reply.error(Errno::ENOENT); return; }
+            };
+            let snap_blob = match self.store.get(&snap_ref.snapshot_key) {
+                Ok(Some(d)) => d,
+                _ => { reply.error(Errno::EIO); return; }
+            };
+            let snap = match tree::read_snapshot(&snap_blob) {
+                Ok(s) => s,
+                Err(_) => { reply.error(Errno::EIO); return; }
+            };
+            let root_key = match tree::extract_key(snap.root_key()) {
+                Ok(k) => k,
+                Err(_) => { reply.error(Errno::EIO); return; }
+            };
             let snap_ino = Self::snapshot_ino(&snap_ref.snapshot_key);
             self.snapshot_roots
                 .lock()
                 .unwrap()
                 .insert(snap_ino, (name.to_string(), root_key));
-            let st = dir_stat(snap_ino, 0o555);
-            return Ok(self.make_entry(st));
+            let attr = dir_attr(snap_ino, 0o555);
+            reply.entry(&TTL, &attr, GEN0);
+            return;
         }
 
         // Normal tree lookup
-        let entry =
-            self.lookup_entry_for_ino(parent, name)
-                .map_err(Self::io_err)?;
+        let entry = match self.lookup_entry_for_ino(parent, name) {
+            Ok(e) => e,
+            Err(e) => { reply.error(errno(e)); return; }
+        };
         let ref_key = if entry.inode_key != ZERO_KEY {
             entry.inode_key
         } else {
@@ -862,48 +1062,66 @@ impl FileSystem for CaciFs {
         self.register_ino(&ref_key, ino);
         self.register_parent(ino, parent, name);
         self.cache_entry(ino, &entry);
-        let st = entry_to_stat(ino, &entry);
-        Ok(self.make_entry(st))
+        let attr = entry_to_attr(ino, &entry);
+        reply.entry(&TTL, &attr, GEN0);
     }
 
-    fn getattr(
-        &self,
-        _ctx: &Context,
-        ino: u64,
-        _handle: Option<u64>,
-    ) -> io::Result<(stat64, Duration)> {
+    fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+        let ino = ino.0;
         debug!("getattr(ino={ino})");
         if ino == ROOT_INO {
-            return Ok((dir_stat(ROOT_INO, 0o755), TTL));
+            reply.attr(&TTL, &dir_attr(ROOT_INO, 0o755));
+            return;
         }
-        if ino == SNAPSHOTS_DIR_INO {
-            return Ok((dir_stat(SNAPSHOTS_DIR_INO, 0o555), TTL));
+        if self.show_snapshots && ino == SNAPSHOTS_DIR_INO {
+            reply.attr(&TTL, &dir_attr(SNAPSHOTS_DIR_INO, 0o555));
+            return;
         }
-        if self.snapshot_roots.lock().unwrap().contains_key(&ino) {
-            return Ok((dir_stat(ino, 0o555), TTL));
+        if self.show_snapshots && self.snapshot_roots.lock().unwrap().contains_key(&ino) {
+            reply.attr(&TTL, &dir_attr(ino, 0o555));
+            return;
         }
         if let Some(entry) = self.cached_entry(ino) {
-            return Ok((entry_to_stat(ino, &entry), TTL));
+            reply.attr(&TTL, &entry_to_attr(ino, &entry));
+            return;
         }
-        let inode_key = self.ino_key(ino).ok_or_else(|| Self::io_err(libc::ENOENT))?;
-        let st = self.inode_stat(ino, &inode_key).map_err(Self::io_err)?;
-        Ok((st, TTL))
+        let inode_key = match self.ino_key(ino) {
+            Some(k) => k,
+            None => { reply.error(Errno::ENOENT); return; }
+        };
+        match self.inode_attr(ino, &inode_key) {
+            Ok(attr) => reply.attr(&TTL, &attr),
+            Err(e) => reply.error(errno(e)),
+        }
     }
 
     fn setattr(
         &self,
-        _ctx: &Context,
-        ino: u64,
-        attr: stat64,
-        _handle: Option<u64>,
-        valid: SetattrValid,
-    ) -> io::Result<(stat64, Duration)> {
-        debug!("setattr(ino={ino}, valid={valid:?})");
+        _req: &Request,
+        ino: INodeNo,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        _atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+        _ctime: Option<SystemTime>,
+        _fh: Option<FileHandle>,
+        _crtime: Option<SystemTime>,
+        _chgtime: Option<SystemTime>,
+        _bkuptime: Option<SystemTime>,
+        _flags: Option<fuser::BsdFileFlags>,
+        reply: ReplyAttr,
+    ) {
+        let ino = ino.0;
+        debug!("setattr(ino={ino})");
         if self.is_snapshot_ino(ino) {
-            return Err(Self::io_err(libc::EROFS));
+            reply.error(Errno::EROFS);
+            return;
         }
         if ino == ROOT_INO {
-            return Ok((dir_stat(ROOT_INO, 0o755), TTL));
+            reply.attr(&TTL, &dir_attr(ROOT_INO, 0o755));
+            return;
         }
 
         let cached = self.cached_entry(ino);
@@ -913,57 +1131,69 @@ impl FileSystem for CaciFs {
             if let Some(ref ce) = cached {
                 (ce.mode, ce.uid, ce.gid, ce.size, ce.mtime_ns, ce.data_ref, ce.data_key)
             } else {
-                let inode_key = self.ino_key(ino).ok_or_else(|| Self::io_err(libc::ENOENT))?;
-                let inode_data = self.read_inode_data(&inode_key).map_err(Self::io_err)?;
-                let old =
-                    tree::read_inode(&inode_data).map_err(|e| {
+                let inode_key = match self.ino_key(ino) {
+                    Some(k) => k,
+                    None => { reply.error(Errno::ENOENT); return; }
+                };
+                let inode_data = match self.read_inode_data(&inode_key) {
+                    Ok(d) => d,
+                    Err(e) => { reply.error(errno(e)); return; }
+                };
+                let old = match tree::read_inode(&inode_data) {
+                    Ok(i) => i,
+                    Err(e) => {
                         error!("bad inode: {e}");
-                        Self::io_err(libc::EIO)
-                    })?;
-                let dk = tree::extract_key(old.data_key()).map_err(|e| {
-                    error!("extract data key: {e}");
-                    Self::io_err(libc::EIO)
-                })?;
+                        reply.error(Errno::EIO);
+                        return;
+                    }
+                };
+                let dk = match tree::extract_key(old.data_key()) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        error!("extract data key: {e}");
+                        reply.error(Errno::EIO);
+                        return;
+                    }
+                };
                 (old.mode(), old.uid(), old.gid(), old.size(), old.mtime_ns(), old.data_ref(), dk)
             };
 
-        let new_mode = if valid.contains(SetattrValid::MODE) {
-            attr.st_mode
-        } else {
-            old_mode
-        };
-        let new_uid = if valid.contains(SetattrValid::UID) {
-            attr.st_uid
-        } else {
-            old_uid
-        };
-        let new_gid = if valid.contains(SetattrValid::GID) {
-            attr.st_gid
-        } else {
-            old_gid
-        };
-        let new_mtime = if valid.contains(SetattrValid::MTIME_NOW) {
-            now_ns_val
-        } else if valid.contains(SetattrValid::MTIME) {
-            (attr.st_mtime as u64) * 1_000_000_000 + (attr.st_mtime_nsec as u64)
-        } else {
-            old_mtime_ns
+        let new_mode = mode.unwrap_or(old_mode);
+        let new_uid = uid.unwrap_or(old_uid);
+        let new_gid = gid.unwrap_or(old_gid);
+        let new_mtime = match mtime {
+            Some(TimeOrNow::SpecificTime(t)) => {
+                t.duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or(Duration::ZERO)
+                    .as_nanos() as u64
+            }
+            Some(TimeOrNow::Now) => now_ns_val,
+            None => old_mtime_ns,
         };
 
-        let (new_size, new_data_ref, new_data_key) = if valid.contains(SetattrValid::SIZE) {
-            let sz = attr.st_size as u64;
+        let (new_size, new_data_ref, new_data_key) = if let Some(sz) = size {
             if sz == 0 {
                 (0u64, schema::DataRef::None, ZERO_KEY)
             } else if sz < old_size {
-                let mut file_data = self.read_file_data_for_ino(ino).map_err(Self::io_err)?;
+                let mut file_data = match self.read_file_data_for_ino(ino) {
+                    Ok(d) => d,
+                    Err(e) => { reply.error(errno(e)); return; }
+                };
                 file_data.truncate(sz as usize);
-                let (dr, dk) = self.store_file_data(&file_data).map_err(Self::io_err)?;
-                (sz, dr, dk)
+                match self.store_file_data(&file_data) {
+                    Ok((dr, dk)) => (sz, dr, dk),
+                    Err(e) => { reply.error(errno(e)); return; }
+                }
             } else if sz > old_size {
-                let mut file_data = self.read_file_data_for_ino(ino).map_err(Self::io_err)?;
+                let mut file_data = match self.read_file_data_for_ino(ino) {
+                    Ok(d) => d,
+                    Err(e) => { reply.error(errno(e)); return; }
+                };
                 file_data.resize(sz as usize, 0);
-                let (dr, dk) = self.store_file_data(&file_data).map_err(Self::io_err)?;
-                (sz, dr, dk)
+                match self.store_file_data(&file_data) {
+                    Ok((dr, dk)) => (sz, dr, dk),
+                    Err(e) => { reply.error(errno(e)); return; }
+                }
             } else {
                 (old_size, old_data_ref, old_data_key)
             }
@@ -992,13 +1222,14 @@ impl FileSystem for CaciFs {
         self.cache_entry(ino, &updated);
 
         if let Some((parent_ino, ref entry_name)) = parent_info {
-            self.update_entry_full(parent_ino, entry_name, Some(updated.clone()))
-                .map_err(Self::io_err)?;
+            if let Err(e) = self.update_entry_full(parent_ino, entry_name, Some(updated.clone())) {
+                reply.error(errno(e));
+                return;
+            }
         }
 
         // Update open file buffers for truncation.
-        if valid.contains(SetattrValid::SIZE) {
-            let sz = attr.st_size as u64;
+        if let Some(sz) = size {
             let mut files = self.open_files.lock().unwrap();
             for of in files.values_mut() {
                 if key_to_ino(&of.key) == ino {
@@ -1009,25 +1240,25 @@ impl FileSystem for CaciFs {
             }
         }
 
-        let st = entry_to_stat(ino, &updated);
-        Ok((st, TTL))
+        let attr = entry_to_attr(ino, &updated);
+        reply.attr(&TTL, &attr);
     }
 
     fn readdir(
         &self,
-        _ctx: &Context,
-        ino: u64,
-        _handle: u64,
-        _size: u32,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
         offset: u64,
-        add_entry: &mut dyn FnMut(FuseDirEntry) -> io::Result<usize>,
-    ) -> io::Result<()> {
+        mut reply: ReplyDirectory,
+    ) {
+        let ino = ino.0;
         debug!("readdir(ino={ino}, offset={offset})");
 
-        if ino == SNAPSHOTS_DIR_INO {
-            let mut all: Vec<(u64, u32, String)> = vec![
-                (SNAPSHOTS_DIR_INO, libc::DT_DIR as u32, ".".to_string()),
-                (ROOT_INO, libc::DT_DIR as u32, "..".to_string()),
+        if self.show_snapshots && ino == SNAPSHOTS_DIR_INO {
+            let mut all: Vec<(u64, FileType, String)> = vec![
+                (SNAPSHOTS_DIR_INO, FileType::Directory, ".".to_string()),
+                (ROOT_INO, FileType::Directory, "..".to_string()),
             ];
             if let Ok(snaps) = self.meta.list_snapshots() {
                 for s in &snaps {
@@ -1048,34 +1279,28 @@ impl FileSystem for CaciFs {
                         .lock()
                         .unwrap()
                         .insert(snap_ino, (s.name.clone(), root_key));
-                    all.push((snap_ino, libc::DT_DIR as u32, s.name.clone()));
+                    all.push((snap_ino, FileType::Directory, s.name.clone()));
                 }
             }
-            for (i, (entry_ino, dtype, name)) in all.iter().enumerate() {
+            for (i, (entry_ino, kind, name)) in all.iter().enumerate() {
                 let entry_offset = (i + 1) as u64;
                 if entry_offset <= offset {
                     continue;
                 }
-                match add_entry(FuseDirEntry {
-                    ino: *entry_ino,
-                    offset: entry_offset,
-                    type_: *dtype,
-                    name: name.as_bytes(),
-                }) {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => break,
-                    Err(e) => return Err(e),
+                if reply.add(INodeNo(*entry_ino), entry_offset, *kind, name) {
+                    break;
                 }
             }
-            return Ok(());
+            reply.ok();
+            return;
         }
 
-        let entries = self
-            .read_tree_entries_for_ino(ino)
-            .map_err(Self::io_err)?;
-        let mut all: Vec<(u64, u32, String)> = Vec::with_capacity(entries.len() + 3);
-        all.push((ino, libc::DT_DIR as u32, ".".to_string()));
+        let entries = match self.read_tree_entries_for_ino(ino) {
+            Ok(e) => e,
+            Err(e) => { reply.error(errno(e)); return; }
+        };
+        let mut all: Vec<(u64, FileType, String)> = Vec::with_capacity(entries.len() + 3);
+        all.push((ino, FileType::Directory, ".".to_string()));
         let parent_ino = if ino == ROOT_INO {
             ROOT_INO
         } else {
@@ -1086,11 +1311,11 @@ impl FileSystem for CaciFs {
                 .map(|(p, _)| *p)
                 .unwrap_or(ROOT_INO)
         };
-        all.push((parent_ino, libc::DT_DIR as u32, "..".to_string()));
-        if ino == ROOT_INO {
+        all.push((parent_ino, FileType::Directory, "..".to_string()));
+        if self.show_snapshots && ino == ROOT_INO {
             all.push((
                 SNAPSHOTS_DIR_INO,
-                libc::DT_DIR as u32,
+                FileType::Directory,
                 ".snapshots".to_string(),
             ));
         }
@@ -1109,40 +1334,100 @@ impl FileSystem for CaciFs {
             self.register_ino(&ref_key, child_ino);
             self.register_parent(child_ino, ino, &e.name);
             self.cache_entry(child_ino, e);
-            let dtype = schema_to_dtype(e.file_type);
-            all.push((child_ino, dtype, e.name.clone()));
+            let kind = schema_to_filetype(e.file_type);
+            all.push((child_ino, kind, e.name.clone()));
         }
-        for (i, (entry_ino, dtype, name)) in all.iter().enumerate() {
+        for (i, (entry_ino, kind, name)) in all.iter().enumerate() {
             let entry_offset = (i + 1) as u64;
             if entry_offset <= offset {
                 continue;
             }
-            match add_entry(FuseDirEntry {
-                ino: *entry_ino,
-                offset: entry_offset,
-                type_: *dtype,
-                name: name.as_bytes(),
-            }) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => break,
-                Err(e) => return Err(e),
+            if reply.add(INodeNo(*entry_ino), entry_offset, *kind, name) {
+                break;
             }
         }
-        Ok(())
+        reply.ok();
+    }
+
+    fn readdirplus(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
+        mut reply: ReplyDirectoryPlus,
+    ) {
+        let ino = ino.0;
+        debug!("readdirplus(ino={ino}, offset={offset})");
+
+        // For .snapshots, fall back to regular readdir behavior
+        if self.show_snapshots && ino == SNAPSHOTS_DIR_INO {
+            reply.error(Errno::ENOSYS);
+            return;
+        }
+
+        let entries = match self.read_tree_entries_for_ino(ino) {
+            Ok(e) => e,
+            Err(e) => { reply.error(errno(e)); return; }
+        };
+
+        let mut all: Vec<(u64, FileAttr, String)> = Vec::with_capacity(entries.len() + 3);
+
+        // "." entry
+        all.push((ino, dir_attr(ino, 0o755), ".".to_string()));
+        // ".." entry
+        let parent_ino = if ino == ROOT_INO {
+            ROOT_INO
+        } else {
+            self.ino_parent.lock().unwrap().get(&ino).map(|(p, _)| *p).unwrap_or(ROOT_INO)
+        };
+        all.push((parent_ino, dir_attr(parent_ino, 0o755), "..".to_string()));
+
+        // .snapshots virtual dir in root
+        if self.show_snapshots && ino == ROOT_INO {
+            all.push((SNAPSHOTS_DIR_INO, dir_attr(SNAPSHOTS_DIR_INO, 0o555), ".snapshots".to_string()));
+        }
+
+        let is_snap = self.is_snapshot_ino(ino);
+        for e in &entries {
+            let ref_key = if e.inode_key != ZERO_KEY { e.inode_key } else { e.data_key };
+            let child_ino = if is_snap {
+                key_to_ino(&ref_key) | SNAPSHOT_INO_FLAG
+            } else {
+                key_to_ino(&ref_key)
+            };
+            self.register_ino(&ref_key, child_ino);
+            self.register_parent(child_ino, ino, &e.name);
+            self.cache_entry(child_ino, e);
+            let attr = entry_to_attr(child_ino, e);
+            all.push((child_ino, attr, e.name.clone()));
+        }
+
+        for (i, (entry_ino, attr, name)) in all.iter().enumerate() {
+            let entry_offset = (i + 1) as u64;
+            if entry_offset <= offset {
+                continue;
+            }
+            if reply.add(INodeNo(*entry_ino), entry_offset, name, &TTL, attr, GEN0) {
+                break;
+            }
+        }
+        reply.ok();
     }
 
     fn read(
         &self,
-        _ctx: &Context,
-        ino: u64,
-        fh: u64,
-        w: &mut dyn ZeroCopyWriter,
-        size: u32,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
         offset: u64,
-        _lock_owner: Option<u64>,
-        _flags: u32,
-    ) -> io::Result<usize> {
+        size: u32,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        reply: ReplyData,
+    ) {
+        let ino = ino.0;
+        let fh = fh.0;
         debug!("read(ino={ino}, fh={fh}, offset={offset}, size={size})");
         // Check if data is buffered in an open file handle.
         {
@@ -1151,52 +1436,60 @@ impl FileSystem for CaciFs {
                 if let Some(ref data) = of.data {
                     let start = offset as usize;
                     if start >= data.len() {
-                        return Ok(0);
+                        reply.data(&[]);
+                        return;
                     }
                     let end = (start + size as usize).min(data.len());
-                    return w.write(&data[start..end]);
+                    reply.data(&data[start..end]);
+                    return;
                 }
             }
         }
-        let data = self.read_file_data_for_ino(ino).map_err(Self::io_err)?;
+        let data = match self.read_file_data_for_ino(ino) {
+            Ok(d) => d,
+            Err(e) => { reply.error(errno(e)); return; }
+        };
         let start = offset as usize;
         if start >= data.len() {
-            return Ok(0);
+            reply.data(&[]);
+            return;
         }
         let end = (start + size as usize).min(data.len());
-        w.write(&data[start..end])
+        reply.data(&data[start..end]);
     }
 
     fn write(
         &self,
-        _ctx: &Context,
-        ino: u64,
-        fh: u64,
-        r: &mut dyn ZeroCopyReader,
-        size: u32,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
         offset: u64,
-        _lock_owner: Option<u64>,
-        _delayed_write: bool,
-        _flags: u32,
-        _fuse_flags: u32,
-    ) -> io::Result<usize> {
-        debug!("write(ino={ino}, fh={fh}, offset={offset}, size={size})");
+        data: &[u8],
+        _write_flags: WriteFlags,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        reply: ReplyWrite,
+    ) {
+        let ino = ino.0;
+        let fh = fh.0;
+        debug!("write(ino={ino}, fh={fh}, offset={offset}, size={})", data.len());
         if self.is_snapshot_ino(ino) {
-            return Err(Self::io_err(libc::EROFS));
+            reply.error(Errno::EROFS);
+            return;
         }
 
-        // Read the incoming data from the ZeroCopyReader.
-        let mut incoming = vec![0u8; size as usize];
-        r.read_exact(&mut incoming)?;
-
         let mut files = self.open_files.lock().unwrap();
-        let of = files
-            .get_mut(&fh)
-            .ok_or_else(|| Self::io_err(libc::ENOENT))?;
+        let of = match files.get_mut(&fh) {
+            Some(of) => of,
+            None => { reply.error(Errno::ENOENT); return; }
+        };
         if of.data.is_none() {
             let inode_key = of.key;
             drop(files);
-            let current = self.read_file_data(&inode_key).map_err(Self::io_err)?;
+            let current = match self.read_file_data(&inode_key) {
+                Ok(d) => d,
+                Err(e) => { reply.error(errno(e)); return; }
+            };
             let mut files = self.open_files.lock().unwrap();
             let of = files.get_mut(&fh).unwrap();
             if of.data.is_none() {
@@ -1204,40 +1497,50 @@ impl FileSystem for CaciFs {
             }
             let buf = of.data.as_mut().unwrap();
             let off = offset as usize;
-            let end = off + incoming.len();
+            let end = off + data.len();
             if end > buf.len() {
                 buf.resize(end, 0);
             }
-            buf[off..end].copy_from_slice(&incoming);
+            buf[off..end].copy_from_slice(data);
             of.dirty = true;
-            return Ok(incoming.len());
+            reply.written(data.len() as u32);
+            return;
         }
         let buf = of.data.as_mut().unwrap();
         let off = offset as usize;
-        let end = off + incoming.len();
+        let end = off + data.len();
         if end > buf.len() {
             buf.resize(end, 0);
         }
-        buf[off..end].copy_from_slice(&incoming);
+        buf[off..end].copy_from_slice(data);
         of.dirty = true;
-        Ok(incoming.len())
+        reply.written(data.len() as u32);
     }
 
     fn create(
         &self,
-        ctx: &Context,
-        parent: u64,
-        name: &CStr,
-        args: CreateIn,
-    ) -> io::Result<(Entry, Option<u64>, OpenOptions, Option<u32>)> {
-        let name = name.to_str().map_err(|_| Self::io_err(libc::ENOENT))?;
-        debug!("create(parent={parent}, name={name:?}, mode={:#o})", args.mode);
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        _umask: u32,
+        _flags: i32,
+        reply: ReplyCreate,
+    ) {
+        let parent = parent.0;
+        let name = match name.to_str() {
+            Some(n) => n,
+            None => { reply.error(Errno::ENOENT); return; }
+        };
+        debug!("create(parent={parent}, name={name:?}, mode={mode:#o})");
         if self.is_snapshot_ino(parent) {
-            return Err(Self::io_err(libc::EROFS));
+            reply.error(Errno::EROFS);
+            return;
         }
-        let (inode_key, _ino, st) = self
-            .create_node(ctx, parent, name, args.mode, schema::FileType::Regular, None)
-            .map_err(Self::io_err)?;
+        let (inode_key, _ino, attr) = match self.create_node(req, parent, name, mode, schema::FileType::Regular, None) {
+            Ok(v) => v,
+            Err(e) => { reply.error(errno(e)); return; }
+        };
         let fh = self.alloc_fh();
         self.open_files.lock().unwrap().insert(
             fh,
@@ -1245,55 +1548,81 @@ impl FileSystem for CaciFs {
                 key: inode_key,
                 data: Some(Vec::new()),
                 dirty: false,
+                backing_id: None,
             },
         );
-        let entry = self.make_entry(st);
-        Ok((entry, Some(fh), OpenOptions::empty(), None))
+        reply.created(&TTL, &attr, GEN0, FileHandle(fh), FopenFlags::empty());
     }
 
     fn mkdir(
         &self,
-        ctx: &Context,
-        parent: u64,
-        name: &CStr,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
         mode: u32,
         _umask: u32,
-    ) -> io::Result<Entry> {
-        let name = name.to_str().map_err(|_| Self::io_err(libc::ENOENT))?;
+        reply: ReplyEntry,
+    ) {
+        let parent = parent.0;
+        let name = match name.to_str() {
+            Some(n) => n,
+            None => { reply.error(Errno::ENOENT); return; }
+        };
         debug!("mkdir(parent={parent}, name={name:?}, mode={mode:#o})");
         if self.is_snapshot_ino(parent) {
-            return Err(Self::io_err(libc::EROFS));
+            reply.error(Errno::EROFS);
+            return;
         }
         let dir_mode = mode | libc::S_IFDIR;
-        let (_key, _ino, st) = self
-            .create_node(ctx, parent, name, dir_mode, schema::FileType::Directory, None)
-            .map_err(Self::io_err)?;
-        Ok(self.make_entry(st))
+        match self.create_node(req, parent, name, dir_mode, schema::FileType::Directory, None) {
+            Ok((_key, _ino, attr)) => reply.entry(&TTL, &attr, GEN0),
+            Err(e) => reply.error(errno(e)),
+        }
     }
 
-    fn unlink(&self, _ctx: &Context, parent: u64, name: &CStr) -> io::Result<()> {
-        let name = name.to_str().map_err(|_| Self::io_err(libc::ENOENT))?;
+    fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let parent = parent.0;
+        let name = match name.to_str() {
+            Some(n) => n,
+            None => { reply.error(Errno::ENOENT); return; }
+        };
         debug!("unlink(parent={parent}, name={name:?})");
         if self.is_snapshot_ino(parent) {
-            return Err(Self::io_err(libc::EROFS));
+            reply.error(Errno::EROFS);
+            return;
         }
-        let entry = self.lookup_entry_for_ino(parent, name).map_err(Self::io_err)?;
+        let entry = match self.lookup_entry_for_ino(parent, name) {
+            Ok(e) => e,
+            Err(e) => { reply.error(errno(e)); return; }
+        };
         if entry.file_type == schema::FileType::Directory {
-            return Err(Self::io_err(libc::EISDIR));
+            reply.error(Errno::EISDIR);
+            return;
         }
-        self.update_entry(parent, name, None, schema::FileType::Regular)
-            .map_err(Self::io_err)
+        match self.update_entry(parent, name, None, schema::FileType::Regular) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(errno(e)),
+        }
     }
 
-    fn rmdir(&self, _ctx: &Context, parent: u64, name: &CStr) -> io::Result<()> {
-        let name = name.to_str().map_err(|_| Self::io_err(libc::ENOENT))?;
+    fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let parent = parent.0;
+        let name = match name.to_str() {
+            Some(n) => n,
+            None => { reply.error(Errno::ENOENT); return; }
+        };
         debug!("rmdir(parent={parent}, name={name:?})");
         if self.is_snapshot_ino(parent) {
-            return Err(Self::io_err(libc::EROFS));
+            reply.error(Errno::EROFS);
+            return;
         }
-        let entry = self.lookup_entry_for_ino(parent, name).map_err(Self::io_err)?;
+        let entry = match self.lookup_entry_for_ino(parent, name) {
+            Ok(e) => e,
+            Err(e) => { reply.error(errno(e)); return; }
+        };
         if entry.file_type != schema::FileType::Directory {
-            return Err(Self::io_err(libc::ENOTDIR));
+            reply.error(Errno::ENOTDIR);
+            return;
         }
         let ref_key = if entry.inode_key != ZERO_KEY {
             entry.inode_key
@@ -1303,38 +1632,60 @@ impl FileSystem for CaciFs {
         let dir_ino = key_to_ino(&ref_key);
         let dir_entries = match self.read_tree_entries_for_ino(dir_ino) {
             Ok(e) => e,
-            Err(_) => self
-                .load_tree_entries_from_cas(&entry.data_key)
-                .map_err(Self::io_err)?,
+            Err(_) => match self.load_tree_entries_from_cas(&entry.data_key) {
+                Ok(e) => e,
+                Err(e) => { reply.error(errno(e)); return; }
+            },
         };
         if !dir_entries.is_empty() {
-            return Err(Self::io_err(libc::ENOTEMPTY));
+            reply.error(Errno::ENOTEMPTY);
+            return;
         }
-        self.update_entry_full(parent, name, None)
-            .map_err(Self::io_err)
+        match self.update_entry_full(parent, name, None) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(errno(e)),
+        }
     }
 
     fn rename(
         &self,
-        _ctx: &Context,
-        parent: u64,
-        name: &CStr,
-        newparent: u64,
-        newname: &CStr,
-        _flags: u32,
-    ) -> io::Result<()> {
-        let name = name.to_str().map_err(|_| Self::io_err(libc::ENOENT))?;
-        let newname = newname.to_str().map_err(|_| Self::io_err(libc::ENOENT))?;
+        _req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        newparent: INodeNo,
+        newname: &OsStr,
+        _flags: RenameFlags,
+        reply: ReplyEmpty,
+    ) {
+        let parent = parent.0;
+        let newparent = newparent.0;
+        let name = match name.to_str() {
+            Some(n) => n,
+            None => { reply.error(Errno::ENOENT); return; }
+        };
+        let newname = match newname.to_str() {
+            Some(n) => n,
+            None => { reply.error(Errno::ENOENT); return; }
+        };
         debug!("rename(parent={parent}, name={name:?}, newparent={newparent}, newname={newname:?})");
         if self.is_snapshot_ino(parent) || self.is_snapshot_ino(newparent) {
-            return Err(Self::io_err(libc::EROFS));
+            reply.error(Errno::EROFS);
+            return;
         }
-        let entry = self.lookup_entry_for_ino(parent, name).map_err(Self::io_err)?;
-        self.update_entry_full(parent, name, None).map_err(Self::io_err)?;
+        let entry = match self.lookup_entry_for_ino(parent, name) {
+            Ok(e) => e,
+            Err(e) => { reply.error(errno(e)); return; }
+        };
+        if let Err(e) = self.update_entry_full(parent, name, None) {
+            reply.error(errno(e));
+            return;
+        }
         let mut new_entry = entry.clone();
         new_entry.name = newname.to_string();
-        self.update_entry_full(newparent, newname, Some(new_entry))
-            .map_err(Self::io_err)?;
+        if let Err(e) = self.update_entry_full(newparent, newname, Some(new_entry)) {
+            reply.error(errno(e));
+            return;
+        }
         let ref_key = if entry.inode_key != ZERO_KEY {
             entry.inode_key
         } else {
@@ -1342,113 +1693,177 @@ impl FileSystem for CaciFs {
         };
         let ino = key_to_ino(&ref_key);
         self.register_parent(ino, newparent, newname);
-        Ok(())
+        reply.ok();
     }
 
-    fn open(
-        &self,
-        _ctx: &Context,
-        ino: u64,
-        _flags: u32,
-        _fuse_flags: u32,
-    ) -> io::Result<(Option<u64>, OpenOptions, Option<u32>)> {
+    fn open(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        let ino = ino.0;
         debug!("open(ino={ino})");
-        let inode_key = self.ino_key(ino).ok_or_else(|| Self::io_err(libc::ENOENT))?;
+        let inode_key = match self.ino_key(ino) {
+            Some(k) => k,
+            None => { reply.error(Errno::ENOENT); return; }
+        };
         let fh = self.alloc_fh();
+
+        // Attempt kernel passthrough for zero-copy reads.
+        if let Some(entry) = self.cached_entry(ino) {
+            let is_regular = entry.file_type == schema::FileType::Regular;
+            let has_data = entry.data_key != ZERO_KEY && entry.size > 0;
+            let is_direct = entry.data_ref == schema::DataRef::Direct;
+
+            if is_regular && has_data && is_direct {
+                if let Some(backing_file) = self.try_passthrough_file(&entry) {
+                    let backing_size = backing_file.metadata().map(|m| m.len()).unwrap_or(0);
+                    if backing_size == entry.size {
+                        match reply.open_backing(&backing_file) {
+                            Ok(backing_id) => {
+                                debug!("open(ino={ino}): passthrough ok, size={}", entry.size);
+                                // Store backing_id in OpenFile — it MUST stay alive
+                                // until release(). Drop calls BACKING_CLOSE.
+                                self.open_files.lock().unwrap().insert(
+                                    fh,
+                                    OpenFile {
+                                        key: inode_key,
+                                        data: None,
+                                        dirty: false,
+                                        backing_id: Some(backing_id),
+                                    },
+                                );
+                                reply.opened_passthrough(FileHandle(fh), FopenFlags::FOPEN_KEEP_CACHE,
+                                    self.open_files.lock().unwrap().get(&fh).unwrap().backing_id.as_ref().unwrap());
+                                return;
+                            }
+                            Err(e) => {
+                                debug!("open(ino={ino}): open_backing failed: {e}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // No passthrough — regular open with kernel page cache retention
         self.open_files.lock().unwrap().insert(
             fh,
             OpenFile {
                 key: inode_key,
                 data: None,
                 dirty: false,
+                backing_id: None,
             },
         );
-
-        // Attempt passthrough fd for zero-copy reads.
-        if let Some(entry) = self.cached_entry(ino) {
-            if let Some(passthrough_fd) = self.try_passthrough_fd(&entry) {
-                return Ok((Some(fh), OpenOptions::empty(), Some(passthrough_fd)));
-            }
-        }
-
-        Ok((Some(fh), OpenOptions::empty(), None))
+        reply.opened(FileHandle(fh), FopenFlags::FOPEN_KEEP_CACHE);
     }
 
     fn release(
         &self,
-        _ctx: &Context,
-        _ino: u64,
-        _flags: u32,
-        fh: u64,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
         _flush: bool,
-        _flock_release: bool,
-        _lock_owner: Option<u64>,
-    ) -> io::Result<()> {
+        reply: ReplyEmpty,
+    ) {
+        let fh = _fh.0;
         debug!("release(fh={fh})");
-        self.flush_open_file(fh).map_err(Self::io_err)?;
+        if let Err(e) = self.flush_open_file(fh) {
+            reply.error(errno(e));
+            return;
+        }
         self.open_files.lock().unwrap().remove(&fh);
-        Ok(())
+        reply.ok();
     }
 
     fn flush(
         &self,
-        _ctx: &Context,
-        _ino: u64,
-        fh: u64,
-        _lock_owner: u64,
-    ) -> io::Result<()> {
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        _lock_owner: LockOwner,
+        reply: ReplyEmpty,
+    ) {
+        let fh = fh.0;
         debug!("flush(fh={fh})");
-        self.flush_open_file(fh).map_err(Self::io_err)
+        match self.flush_open_file(fh) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(errno(e)),
+        }
     }
 
-    fn readlink(&self, _ctx: &Context, ino: u64) -> io::Result<Vec<u8>> {
+    fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
+        let ino = ino.0;
         debug!("readlink(ino={ino})");
-        let inode_key = self.ino_key(ino).ok_or_else(|| Self::io_err(libc::ENOENT))?;
-        let data = self.read_inode_data(&inode_key).map_err(Self::io_err)?;
-        let inode = tree::read_inode(&data).map_err(|e| {
-            error!("bad inode: {e}");
-            Self::io_err(libc::EIO)
-        })?;
+        let inode_key = match self.ino_key(ino) {
+            Some(k) => k,
+            None => { reply.error(Errno::ENOENT); return; }
+        };
+        let data = match self.read_inode_data(&inode_key) {
+            Ok(d) => d,
+            Err(e) => { reply.error(errno(e)); return; }
+        };
+        let inode = match tree::read_inode(&data) {
+            Ok(i) => i,
+            Err(e) => {
+                error!("bad inode: {e}");
+                reply.error(Errno::EIO);
+                return;
+            }
+        };
         match inode.symlink_target() {
-            Some(target) => Ok(target.as_bytes().to_vec()),
-            None => Err(Self::io_err(libc::EINVAL)),
+            Some(target) => reply.data(target.as_bytes()),
+            None => reply.error(Errno::EINVAL),
         }
     }
 
     fn symlink(
         &self,
-        ctx: &Context,
-        linkname: &CStr,
-        parent: u64,
-        name: &CStr,
-    ) -> io::Result<Entry> {
-        let link_name = name.to_str().map_err(|_| Self::io_err(libc::ENOENT))?;
-        let target_str = linkname.to_str().map_err(|_| Self::io_err(libc::ENOENT))?;
+        req: &Request,
+        parent: INodeNo,
+        link_name: &OsStr,
+        target: &Path,
+        reply: ReplyEntry,
+    ) {
+        let parent = parent.0;
+        let link_name = match link_name.to_str() {
+            Some(n) => n,
+            None => { reply.error(Errno::ENOENT); return; }
+        };
+        let target_str = match target.to_str() {
+            Some(t) => t,
+            None => { reply.error(Errno::ENOENT); return; }
+        };
         debug!("symlink(parent={parent}, link={link_name:?}, target={target_str:?})");
         if self.is_snapshot_ino(parent) {
-            return Err(Self::io_err(libc::EROFS));
+            reply.error(Errno::EROFS);
+            return;
         }
         let mode = libc::S_IFLNK | 0o777;
-        let (_key, _ino, st) = self
-            .create_node(ctx, parent, link_name, mode, schema::FileType::Symlink, Some(target_str))
-            .map_err(Self::io_err)?;
-        Ok(self.make_entry(st))
+        match self.create_node(req, parent, link_name, mode, schema::FileType::Symlink, Some(target_str)) {
+            Ok((_key, _ino, attr)) => reply.entry(&TTL, &attr, GEN0),
+            Err(e) => reply.error(errno(e)),
+        }
     }
 
     fn fsync(
         &self,
-        _ctx: &Context,
-        _ino: u64,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
         _datasync: bool,
-        fh: u64,
-    ) -> io::Result<()> {
+        reply: ReplyEmpty,
+    ) {
+        let fh = fh.0;
         debug!("fsync(fh={fh})");
-        self.flush_open_file(fh).map_err(Self::io_err)
+        match self.flush_open_file(fh) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(errno(e)),
+        }
     }
 
-    fn access(&self, _ctx: &Context, _ino: u64, _mask: u32) -> io::Result<()> {
+    fn access(&self, _req: &Request, _ino: INodeNo, _mask: AccessFlags, reply: ReplyEmpty) {
         // Allow all access — we don't implement permission checks.
-        Ok(())
+        reply.ok();
     }
 }
 
@@ -1460,71 +1875,25 @@ impl FileSystem for CaciFs {
 pub fn mount(
     store: Box<dyn BlobStore + Send + Sync>,
     passthrough_store: Option<Arc<dyn BlobStorePath + Send + Sync>>,
+    fd_store: Option<Arc<dyn caci_store::BlobStoreFd + Send + Sync>>,
     meta: MetadataStore,
     mountpoint: &Path,
     chunk_size: usize,
     root_key: Option<Key>,
+    show_snapshots: bool,
 ) -> anyhow::Result<()> {
     if let Some(key) = root_key {
         meta.set_head(&key)?;
     }
-    let fs = CaciFs::new(store, passthrough_store, meta, chunk_size);
-    let fs = Arc::new(fs);
-    let server = Arc::new(Server::new(fs));
-
-    let mut se = FuseSession::new(mountpoint, "caci", "", false)
-        .map_err(|e| anyhow::anyhow!("FuseSession::new: {e}"))?;
-    se.mount()
-        .map_err(|e| anyhow::anyhow!("FuseSession mount: {e}"))?;
-
-    info!("FUSE mounted at {}", mountpoint.display());
-
-    // Use multiple worker threads for parallelism.
-    let num_threads = std::thread::available_parallelism()
-        .map(|n| n.get().min(8))
-        .unwrap_or(4);
-
-    let mut handles = Vec::with_capacity(num_threads);
-    for i in 0..num_threads {
-        let mut ch: FuseChannel = se
-            .new_channel()
-            .map_err(|e| anyhow::anyhow!("new_channel: {e}"))?;
-        let server = server.clone();
-        handles.push(std::thread::Builder::new()
-            .name(format!("fuse-worker-{i}"))
-            .stack_size(64 * 1024 * 1024) // 64 MB stack for deep COW recursion
-            .spawn(move || {
-            debug!("FUSE worker thread {i} started");
-            loop {
-                match ch.get_request() {
-                    Ok(Some((reader, writer))) => {
-                        if let Err(e) =
-                            server.handle_message(reader, writer.into(), None, None)
-                        {
-                            error!("handle_message error: {e}");
-                            break;
-                        }
-                    }
-                    Ok(None) => {
-                        debug!("FUSE worker thread {i}: session ended");
-                        break;
-                    }
-                    Err(e) => {
-                        error!("FUSE worker thread {i} get_request error: {e}");
-                        break;
-                    }
-                }
-            }
-        }).map_err(|e| anyhow::anyhow!("spawn worker thread: {e}"))?);
-    }
-
-    // Block until all worker threads exit (which happens on unmount).
-    for h in handles {
-        let _ = h.join();
-    }
-
-    se.umount()
-        .map_err(|e| anyhow::anyhow!("umount error: {e}"))?;
+    let fs = CaciFs::new(store, passthrough_store, fd_store, meta, chunk_size, show_snapshots);
+    let mut config = Config::default();
+    config.mount_options = vec![
+        MountOption::FSName("caci".to_string()),
+        MountOption::AutoUnmount,
+    ];
+    config.acl = SessionACL::All;
+    info!("FUSE mounting at {}", mountpoint.display());
+    fuser::mount2(fs, mountpoint, &config)?;
     info!("FUSE unmounted");
     Ok(())
 }

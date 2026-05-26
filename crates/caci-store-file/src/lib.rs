@@ -33,9 +33,9 @@ impl FileStore {
         let hex = key_to_hex(key);
         let shard = &hex[..2];
         let shard_dir = self.root.join(shard);
-        if !shard_dir.exists() {
-            fs::create_dir_all(&shard_dir)?;
-        }
+        // Use create_dir_all unconditionally — it's idempotent and handles
+        // the race where multiple threads check exists() then create.
+        fs::create_dir_all(&shard_dir)?;
         Ok(())
     }
 }

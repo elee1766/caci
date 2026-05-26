@@ -7,6 +7,7 @@ members = [
     "crates/caci-store-pack",
     "crates/caci-store-proxy",
     "crates/caci-store-tiered",
+    "crates/caci-store-unix",
     "crates/caci-server",
     "crates/caci-fs",
     "crates/caci-cli",
