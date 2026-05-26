@@ -1,0 +1,2 @@
+[tools]
+flatc = { version = "latest", exe = "flatc" }

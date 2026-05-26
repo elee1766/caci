@@ -1,0 +1,28 @@
+[package]
+name = "caci-cli"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "caci"
+path = "src/main.rs"
+
+[dependencies]
+caci-store = { path = "../caci-store" }
+caci-store-file = { path = "../caci-store-file" }
+caci-store-mem = { path = "../caci-store-mem" }
+caci-store-pack = { path = "../caci-store-pack" }
+caci-store-proxy = { path = "../caci-store-proxy" }
+caci-store-tiered = { path = "../caci-store-tiered" }
+caci-server = { path = "../caci-server" }
+caci-fs = { path = "../caci-fs" }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+mimalloc = { version = "0.1", default-features = false }
+quinn = "0.11"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { version = "1", features = ["derive"] }
+yaml_serde = "0.10"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

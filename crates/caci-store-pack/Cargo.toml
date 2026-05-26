@@ -1,0 +1,9 @@
+[package]
+name = "caci-store-pack"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+caci-store = { path = "../caci-store" }
+tracing = "0.1"
+xorf = { version = "0.12", features = ["serde"] }

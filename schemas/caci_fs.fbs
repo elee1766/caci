@@ -1,0 +1,139 @@
+namespace caci.fs;
+
+/// File type enumeration.
+enum FileType : byte {
+    Regular = 0,
+    Directory = 1,
+    Symlink = 2,
+}
+
+/// How a file's data is referenced.
+enum DataRef : byte {
+    /// data_key points to a single blob (small files, ≤ one chunk).
+    Direct = 0,
+    /// data_key points to a ChunkList blob.
+    ChunkList = 1,
+    /// No data (empty file or directory without a tree yet).
+    None = 2,
+}
+
+/// Chunking algorithm used to split a file into chunks.
+enum ChunkAlgorithm : byte {
+    /// Fixed-size chunks.
+    Fixed = 0,
+    /// Content-defined chunking (FastCDC).
+    FastCDC = 1,
+}
+
+/// A single entry in a directory.
+///
+/// Contains inline metadata sufficient for stat() and readdir() without
+/// needing to read the full Inode blob. The full Inode blob is only
+/// needed for rarely-accessed metadata (atime, ctime, nlink, xattrs,
+/// symlink target).
+table TreeEntry {
+    /// File or subdirectory name.
+    name: string (required);
+    /// Type of this entry.
+    file_type: FileType;
+
+    // -- Inline summary (avoids extra CAS read for stat/readdir) --
+
+    /// Unix file mode (permissions + type bits).
+    mode: uint32;
+    /// File size in bytes.
+    size: uint64;
+    /// Modification time (nanoseconds since epoch).
+    mtime_ns: uint64;
+    /// Owner user ID.
+    uid: uint32;
+    /// Owner group ID.
+    gid: uint32;
+
+    // -- Data reference --
+
+    /// How data_key should be interpreted.
+    data_ref: DataRef = None;
+    /// 32-byte BLAKE3 key pointing to the data.
+    /// For regular files: blob (Direct) or ChunkList.
+    /// For directories: the child Tree blob.
+    data_key: [ubyte];
+
+    // -- Full inode reference (optional, for extended metadata) --
+
+    /// 32-byte BLAKE3 key pointing to the full Inode blob.
+    /// Only needed for: atime, ctime, nlink, symlink_target, xattrs.
+    /// If empty, the inline summary IS the complete metadata.
+    inode_key: [ubyte];
+}
+
+/// Directory contents — a sorted list of entries.
+///
+/// Stored as a content-addressed blob in the CAS.
+/// key = blake3(flatbuffers_bytes)
+table Tree {
+    /// Directory entries, sorted by name.
+    entries: [TreeEntry];
+}
+
+/// Full inode metadata — only stored when extended metadata is needed.
+///
+/// For most files, the inline metadata in TreeEntry is sufficient.
+/// This blob is created for files that have:
+/// - Symlink targets
+/// - Non-default nlink
+/// - Need to track atime/ctime separately from mtime
+table Inode {
+    /// Unix file mode (permissions + type bits).
+    mode: uint32;
+    /// Owner user ID.
+    uid: uint32;
+    /// Owner group ID.
+    gid: uint32;
+    /// File size in bytes.
+    size: uint64;
+    /// Modification time (nanoseconds since epoch).
+    mtime_ns: uint64;
+    /// Access time (nanoseconds since epoch).
+    atime_ns: uint64;
+    /// Change time (nanoseconds since epoch).
+    ctime_ns: uint64;
+    /// Hard link count.
+    nlink: uint32 = 1;
+    /// How data_key should be interpreted.
+    data_ref: DataRef = None;
+    /// 32-byte BLAKE3 key pointing to the data blob or ChunkList.
+    data_key: [ubyte];
+    /// Symlink target path (only set for symlinks).
+    symlink_target: string;
+}
+
+/// An ordered list of chunk keys for a large file.
+///
+/// Stored as a content-addressed blob in the CAS.
+/// key = blake3(flatbuffers_bytes)
+table ChunkList {
+    /// The chunking algorithm used.
+    algorithm: ChunkAlgorithm;
+    /// Target chunk size in bytes (mainly for fixed chunking).
+    chunk_size: uint32;
+    /// Total number of chunks.
+    count: uint32;
+    /// Packed 32-byte BLAKE3 keys. Length must equal count * 32.
+    keys: [ubyte];
+}
+
+/// A snapshot capturing the filesystem state at a point in time.
+///
+/// Stored as a content-addressed blob in the CAS.
+/// key = blake3(flatbuffers_bytes)
+table Snapshot {
+    /// 32-byte BLAKE3 key pointing to the root Tree blob.
+    root_key: [ubyte];
+    /// 32-byte BLAKE3 key pointing to the parent Snapshot (empty if none).
+    parent_key: [ubyte];
+    /// Timestamp in nanoseconds since epoch.
+    timestamp_ns: uint64;
+    /// Human-readable snapshot message.
+    message: string;
+}

@@ -1,0 +1,14 @@
+[workspace]
+members = [
+    "crates/caci-protocol",
+    "crates/caci-store",
+    "crates/caci-store-file",
+    "crates/caci-store-mem",
+    "crates/caci-store-pack",
+    "crates/caci-store-proxy",
+    "crates/caci-store-tiered",
+    "crates/caci-server",
+    "crates/caci-fs",
+    "crates/caci-cli",
+]
+resolver = "3"
