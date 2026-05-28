@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-caci-store = { path = "../caci-store" }
-caci-store-file = { path = "../caci-store-file" }
+caci-store = { path = "../store/core" }
+caci-store-file = { path = "../store/file" }
 anyhow = "1"
 flatbuffers = "25"
 fuser = "0.17"

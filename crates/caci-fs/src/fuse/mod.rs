@@ -7,7 +7,8 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use caci_store::Mutex;
 use std::time::Duration;
 
 use fuser::{
@@ -23,6 +24,7 @@ use crate::generated::caci::fs as schema;
 use crate::metadata::MetadataStore;
 use crate::tree::{self, DirEntry};
 use caci_store::{BlobStore, BlobStorePath, ChunkResult, Key, ZERO_KEY, chunk_fixed, key_to_ino, read_chunks};
+use caci_store::GetRequest;
 
 use helpers::{
     OpenFile, dir_attr, entry_to_attr, inode_to_attr,
@@ -99,7 +101,7 @@ impl CaciFs {
     }
 
     fn snapshot_root_tree_key(&self, ino: u64) -> Option<Key> {
-        self.snapshot_roots.lock().unwrap().get(&ino).map(|(_, k)| *k)
+        self.snapshot_roots.lock().get(&ino).map(|(_, k)| *k)
     }
 
     fn alloc_fh(&self) -> u64 {
@@ -110,35 +112,35 @@ impl CaciFs {
         if ino == ROOT_INO {
             return self.meta.get_head().ok();
         }
-        self.ino_to_key.lock().unwrap().get(&ino).copied()
+        self.ino_to_key.lock().get(&ino).copied()
     }
 
     fn register_ino(&self, key: &Key, ino: u64) {
-        self.ino_to_key.lock().unwrap().insert(ino, *key);
+        self.ino_to_key.lock().insert(ino, *key);
     }
 
     fn register_parent(&self, child_ino: u64, parent_ino: u64, name: &str) {
         self.ino_parent
             .lock()
-            .unwrap()
             .insert(child_ino, (parent_ino, name.to_string()));
     }
 
     fn cache_entry(&self, ino: u64, entry: &DirEntry) {
-        self.ino_to_entry.lock().unwrap().insert(ino, entry.clone());
+        self.ino_to_entry.lock().insert(ino, entry.clone());
     }
 
     fn cached_entry(&self, ino: u64) -> Option<DirEntry> {
-        self.ino_to_entry.lock().unwrap().get(&ino).cloned()
+        self.ino_to_entry.lock().get(&ino).cloned()
     }
 
     fn read_inode_data(&self, inode_key: &Key) -> Result<Vec<u8>, i32> {
         self.store
-            .get(inode_key)
+            .get(&GetRequest::new(inode_key))
             .map_err(|e| {
                 error!("store get error: {e}");
                 libc::EIO
             })?
+            .map(|b| b.to_vec())
             .ok_or(libc::ENOENT)
     }
 
@@ -167,11 +169,12 @@ impl CaciFs {
                     return Ok(Vec::new());
                 }
                 self.store
-                    .get(data_key)
+                    .get(&GetRequest::new(data_key))
                     .map_err(|e| {
                         error!("store read: {e}");
                         libc::EIO
                     })?
+                    .map(|b| b.to_vec())
                     .ok_or_else(|| {
                         error!("data blob missing");
                         libc::EIO
@@ -183,7 +186,7 @@ impl CaciFs {
                 }
                 let cl_data = self
                     .store
-                    .get(data_key)
+                    .get(&GetRequest::new(data_key))
                     .map_err(|e| {
                         error!("store read chunklist: {e}");
                         libc::EIO
@@ -274,7 +277,7 @@ impl CaciFs {
     fn load_tree_entries_from_cas(&self, tree_key: &Key) -> Result<Vec<DirEntry>, i32> {
         let data = self
             .store
-            .get(tree_key)
+            .get(&GetRequest::new(tree_key))
             .map_err(|e| {
                 error!("store read tree: {e}");
                 libc::EIO
@@ -287,7 +290,7 @@ impl CaciFs {
     }
 
     fn read_tree_entries_for_ino(&self, ino: u64) -> Result<Vec<DirEntry>, i32> {
-        if let Some(entries) = self.dirty_trees.lock().unwrap().get(&ino) {
+        if let Some(entries) = self.dirty_trees.lock().get(&ino) {
             return Ok(entries.clone());
         }
         let tree_key = self.dir_tree_key(ino)?;
@@ -295,7 +298,7 @@ impl CaciFs {
     }
 
     fn lookup_entry_for_ino(&self, dir_ino: u64, name: &str) -> Result<DirEntry, i32> {
-        if let Some(entries) = self.dirty_trees.lock().unwrap().get(&dir_ino) {
+        if let Some(entries) = self.dirty_trees.lock().get(&dir_ino) {
             return entries
                 .iter()
                 .find(|e| e.name == name)
@@ -305,7 +308,7 @@ impl CaciFs {
         let tree_key = self.dir_tree_key(dir_ino)?;
         let data = self
             .store
-            .get(&tree_key)
+            .get(&GetRequest::new(&tree_key))
             .map_err(|e| {
                 error!("store get: {e}");
                 libc::EIO
@@ -387,14 +390,14 @@ impl CaciFs {
         name: &str,
         new_entry: Option<DirEntry>,
     ) -> Result<(), i32> {
-        let mut dirty = self.dirty_trees.lock().unwrap();
+        let mut dirty = self.dirty_trees.lock();
         let entries = if let Some(existing) = dirty.get_mut(&parent_ino) {
             existing
         } else {
             let tree_key = self.dir_tree_key(parent_ino)?;
             let loaded = self.load_tree_entries_from_cas(&tree_key)?;
             dirty.insert(parent_ino, loaded);
-            dirty.get_mut(&parent_ino).unwrap()
+            dirty.get_mut(&parent_ino).expect("just inserted")
         };
         match new_entry {
             None => {
@@ -422,18 +425,18 @@ impl CaciFs {
         new_inode_key: Option<Key>,
         file_type: schema::FileType,
     ) -> Result<(), i32> {
-        if new_inode_key.is_none() {
-            return self.update_entry_full(parent_ino, name, None);
-        }
-        let key = new_inode_key.unwrap();
-        let mut dirty = self.dirty_trees.lock().unwrap();
+        let key = match new_inode_key {
+            None => return self.update_entry_full(parent_ino, name, None),
+            Some(k) => k,
+        };
+        let mut dirty = self.dirty_trees.lock();
         let entries = if let Some(existing) = dirty.get_mut(&parent_ino) {
             existing
         } else {
             let tree_key = self.dir_tree_key(parent_ino)?;
             let loaded = self.load_tree_entries_from_cas(&tree_key)?;
             dirty.insert(parent_ino, loaded);
-            dirty.get_mut(&parent_ino).unwrap()
+            dirty.get_mut(&parent_ino).expect("just inserted")
         };
         if let Some(existing) = entries.iter_mut().find(|e| e.name == name) {
             existing.inode_key = key;
@@ -461,7 +464,7 @@ impl CaciFs {
         self.flush_all_dirty_open_files()?;
 
         let dirty = {
-            let mut d = self.dirty_trees.lock().unwrap();
+            let mut d = self.dirty_trees.lock();
             std::mem::take(&mut *d)
         };
         if dirty.is_empty() {
@@ -513,16 +516,16 @@ impl CaciFs {
                 }
 
                 self.register_ino(&tree_key, ino);
-                self.ino_to_key.lock().unwrap().insert(ino, tree_key);
+                self.ino_to_key.lock().insert(ino, tree_key);
 
                 {
-                    let mut cache = self.ino_to_entry.lock().unwrap();
+                    let mut cache = self.ino_to_entry.lock();
                     if let Some(entry) = cache.get_mut(&ino) {
                         entry.data_key = tree_key;
                     }
                 }
 
-                let parent_info = self.ino_parent.lock().unwrap().get(&ino).cloned();
+                let parent_info = self.ino_parent.lock().get(&ino).cloned();
                 if let Some((parent_ino, entry_name)) = parent_info {
                     let parent_entries = if let Some(pe) = working_trees.get_mut(&parent_ino) {
                         pe
@@ -530,7 +533,7 @@ impl CaciFs {
                         let parent_tree_key = self.dir_tree_key(parent_ino)?;
                         let loaded = self.load_tree_entries_from_cas(&parent_tree_key)?;
                         working_trees.insert(parent_ino, loaded);
-                        working_trees.get_mut(&parent_ino).unwrap()
+                        working_trees.get_mut(&parent_ino).expect("just inserted")
                     };
                     if let Some(e) = parent_entries.iter_mut().find(|e| e.name == entry_name) {
                         e.data_key = tree_key;
@@ -557,7 +560,7 @@ impl CaciFs {
                 libc::EIO
             })?;
         } else if working_trees.contains_key(&ROOT_INO) {
-            let mut entries = working_trees.remove(&ROOT_INO).unwrap();
+            let mut entries = working_trees.remove(&ROOT_INO).expect("just checked contains_key");
             let tree_key = tree::build_tree(&self.store, &mut entries).map_err(|e| {
                 error!("flush build root tree: {e}");
                 libc::EIO
@@ -579,7 +582,7 @@ impl CaciFs {
             depths.insert(ROOT_INO, 0);
             return;
         }
-        let parent_info = self.ino_parent.lock().unwrap().get(&ino).cloned();
+        let parent_info = self.ino_parent.lock().get(&ino).cloned();
         match parent_info {
             Some((parent_ino, _)) => {
                 self.compute_depth(parent_ino, depths);
@@ -594,7 +597,7 @@ impl CaciFs {
 
     fn flush_all_dirty_open_files(&self) -> Result<(), i32> {
         let dirty_fhs: Vec<u64> = {
-            let files = self.open_files.lock().unwrap();
+            let files = self.open_files.lock();
             files
                 .iter()
                 .filter(|(_, of)| of.dirty)
@@ -609,7 +612,7 @@ impl CaciFs {
 
     fn flush_open_file_data(&self, fh: u64) -> Result<(), i32> {
         let (old_key, ino, data, dirty) = {
-            let files = self.open_files.lock().unwrap();
+            let files = self.open_files.lock();
             match files.get(&fh) {
                 Some(of) => {
                     let ino = key_to_ino(&of.key);
@@ -627,7 +630,7 @@ impl CaciFs {
         let now = now_ns();
 
         let updated_entry = {
-            let mut cache = self.ino_to_entry.lock().unwrap();
+            let mut cache = self.ino_to_entry.lock();
             if let Some(entry) = cache.get_mut(&ino) {
                 entry.data_ref = data_ref;
                 entry.data_key = data_key;
@@ -639,7 +642,7 @@ impl CaciFs {
             }
         };
 
-        let parent_info = self.ino_parent.lock().unwrap().get(&ino).cloned();
+        let parent_info = self.ino_parent.lock().get(&ino).cloned();
         if let Some((parent_ino, ref entry_name)) = parent_info {
             if let Some(ref entry) = updated_entry {
                 self.update_entry_full(parent_ino, entry_name, Some(entry.clone()))?;
@@ -648,7 +651,7 @@ impl CaciFs {
                     self.rebuild_inode_with_data(&old_key, data_ref, &data_key, new_size)?;
                 let new_ino = key_to_ino(&new_inode_key);
                 self.register_ino(&new_inode_key, new_ino);
-                self.ino_to_key.lock().unwrap().insert(ino, new_inode_key);
+                self.ino_to_key.lock().insert(ino, new_inode_key);
                 self.register_parent(new_ino, parent_ino, entry_name);
                 self.update_entry(
                     parent_ino,
@@ -657,7 +660,7 @@ impl CaciFs {
                     schema::FileType::Regular,
                 )?;
                 {
-                    let mut files = self.open_files.lock().unwrap();
+                    let mut files = self.open_files.lock();
                     if let Some(of) = files.get_mut(&fh) {
                         of.key = new_inode_key;
                         of.dirty = false;
@@ -668,7 +671,7 @@ impl CaciFs {
         }
 
         {
-            let mut files = self.open_files.lock().unwrap();
+            let mut files = self.open_files.lock();
             if let Some(of) = files.get_mut(&fh) {
                 of.dirty = false;
             }
@@ -809,7 +812,7 @@ impl CaciFs {
         use std::os::unix::io::{AsRawFd, FromRawFd};
 
         // Read the chunk list blob to get individual chunk keys
-        let cl_data = self.store.get(chunk_list_key).ok()??;
+        let cl_data = self.store.get(&GetRequest::new(chunk_list_key)).ok()??;
         let cl = tree::read_chunk_list(&cl_data).ok()?;
         let chunk_keys = tree::extract_chunk_keys(&cl).ok()?;
 
@@ -1022,7 +1025,7 @@ impl Filesystem for CaciFs {
                 Ok(r) => r,
                 Err(_) => { reply.error(Errno::ENOENT); return; }
             };
-            let snap_blob = match self.store.get(&snap_ref.snapshot_key) {
+            let snap_blob = match self.store.get(&GetRequest::new(&snap_ref.snapshot_key)) {
                 Ok(Some(d)) => d,
                 _ => { reply.error(Errno::EIO); return; }
             };
@@ -1037,7 +1040,6 @@ impl Filesystem for CaciFs {
             let snap_ino = Self::snapshot_ino(&snap_ref.snapshot_key);
             self.snapshot_roots
                 .lock()
-                .unwrap()
                 .insert(snap_ino, (name.to_string(), root_key));
             let attr = dir_attr(snap_ino, 0o555);
             reply.entry(&TTL, &attr, GEN0);
@@ -1077,7 +1079,7 @@ impl Filesystem for CaciFs {
             reply.attr(&TTL, &dir_attr(SNAPSHOTS_DIR_INO, 0o555));
             return;
         }
-        if self.show_snapshots && self.snapshot_roots.lock().unwrap().contains_key(&ino) {
+        if self.show_snapshots && self.snapshot_roots.lock().contains_key(&ino) {
             reply.attr(&TTL, &dir_attr(ino, 0o555));
             return;
         }
@@ -1203,7 +1205,7 @@ impl Filesystem for CaciFs {
 
         let ft = mode_to_schema_filetype(new_mode);
 
-        let parent_info = self.ino_parent.lock().unwrap().get(&ino).cloned();
+        let parent_info = self.ino_parent.lock().get(&ino).cloned();
         let entry_name = parent_info.as_ref().map(|(_, n)| n.clone()).unwrap_or_default();
 
         let updated = DirEntry {
@@ -1230,7 +1232,7 @@ impl Filesystem for CaciFs {
 
         // Update open file buffers for truncation.
         if let Some(sz) = size {
-            let mut files = self.open_files.lock().unwrap();
+            let mut files = self.open_files.lock();
             for of in files.values_mut() {
                 if key_to_ino(&of.key) == ino {
                     if let Some(ref mut buf) = of.data {
@@ -1262,7 +1264,7 @@ impl Filesystem for CaciFs {
             ];
             if let Ok(snaps) = self.meta.list_snapshots() {
                 for s in &snaps {
-                    let snap_blob = match self.store.get(&s.snapshot_key) {
+                    let snap_blob = match self.store.get(&GetRequest::new(&s.snapshot_key)) {
                         Ok(Some(d)) => d,
                         _ => continue,
                     };
@@ -1277,7 +1279,6 @@ impl Filesystem for CaciFs {
                     let snap_ino = Self::snapshot_ino(&s.snapshot_key);
                     self.snapshot_roots
                         .lock()
-                        .unwrap()
                         .insert(snap_ino, (s.name.clone(), root_key));
                     all.push((snap_ino, FileType::Directory, s.name.clone()));
                 }
@@ -1306,7 +1307,6 @@ impl Filesystem for CaciFs {
         } else {
             self.ino_parent
                 .lock()
-                .unwrap()
                 .get(&ino)
                 .map(|(p, _)| *p)
                 .unwrap_or(ROOT_INO)
@@ -1379,7 +1379,7 @@ impl Filesystem for CaciFs {
         let parent_ino = if ino == ROOT_INO {
             ROOT_INO
         } else {
-            self.ino_parent.lock().unwrap().get(&ino).map(|(p, _)| *p).unwrap_or(ROOT_INO)
+            self.ino_parent.lock().get(&ino).map(|(p, _)| *p).unwrap_or(ROOT_INO)
         };
         all.push((parent_ino, dir_attr(parent_ino, 0o755), "..".to_string()));
 
@@ -1431,7 +1431,7 @@ impl Filesystem for CaciFs {
         debug!("read(ino={ino}, fh={fh}, offset={offset}, size={size})");
         // Check if data is buffered in an open file handle.
         {
-            let files = self.open_files.lock().unwrap();
+            let files = self.open_files.lock();
             if let Some(of) = files.get(&fh) {
                 if let Some(ref data) = of.data {
                     let start = offset as usize;
@@ -1478,7 +1478,7 @@ impl Filesystem for CaciFs {
             return;
         }
 
-        let mut files = self.open_files.lock().unwrap();
+        let mut files = self.open_files.lock();
         let of = match files.get_mut(&fh) {
             Some(of) => of,
             None => { reply.error(Errno::ENOENT); return; }
@@ -1490,12 +1490,15 @@ impl Filesystem for CaciFs {
                 Ok(d) => d,
                 Err(e) => { reply.error(errno(e)); return; }
             };
-            let mut files = self.open_files.lock().unwrap();
-            let of = files.get_mut(&fh).unwrap();
+            let mut files = self.open_files.lock();
+            let of = match files.get_mut(&fh) {
+                Some(of) => of,
+                None => { reply.error(Errno::ENOENT); return; }
+            };
             if of.data.is_none() {
                 of.data = Some(current);
             }
-            let buf = of.data.as_mut().unwrap();
+            let buf = of.data.as_mut().expect("just set to Some");
             let off = offset as usize;
             let end = off + data.len();
             if end > buf.len() {
@@ -1506,7 +1509,8 @@ impl Filesystem for CaciFs {
             reply.written(data.len() as u32);
             return;
         }
-        let buf = of.data.as_mut().unwrap();
+        // of.data.is_none() was false, so data is Some
+        let buf = of.data.as_mut().expect("checked is_some above");
         let off = offset as usize;
         let end = off + data.len();
         if end > buf.len() {
@@ -1542,7 +1546,7 @@ impl Filesystem for CaciFs {
             Err(e) => { reply.error(errno(e)); return; }
         };
         let fh = self.alloc_fh();
-        self.open_files.lock().unwrap().insert(
+        self.open_files.lock().insert(
             fh,
             OpenFile {
                 key: inode_key,
@@ -1720,7 +1724,8 @@ impl Filesystem for CaciFs {
                                 debug!("open(ino={ino}): passthrough ok, size={}", entry.size);
                                 // Store backing_id in OpenFile — it MUST stay alive
                                 // until release(). Drop calls BACKING_CLOSE.
-                                self.open_files.lock().unwrap().insert(
+                                let mut files = self.open_files.lock();
+                                files.insert(
                                     fh,
                                     OpenFile {
                                         key: inode_key,
@@ -1729,8 +1734,11 @@ impl Filesystem for CaciFs {
                                         backing_id: Some(backing_id),
                                     },
                                 );
-                                reply.opened_passthrough(FileHandle(fh), FopenFlags::FOPEN_KEEP_CACHE,
-                                    self.open_files.lock().unwrap().get(&fh).unwrap().backing_id.as_ref().unwrap());
+                                let bid = files.get(&fh)
+                                    .expect("just inserted")
+                                    .backing_id.as_ref()
+                                    .expect("just set to Some");
+                                reply.opened_passthrough(FileHandle(fh), FopenFlags::FOPEN_KEEP_CACHE, bid);
                                 return;
                             }
                             Err(e) => {
@@ -1743,7 +1751,7 @@ impl Filesystem for CaciFs {
         }
 
         // No passthrough — regular open with kernel page cache retention
-        self.open_files.lock().unwrap().insert(
+        self.open_files.lock().insert(
             fh,
             OpenFile {
                 key: inode_key,
@@ -1771,7 +1779,7 @@ impl Filesystem for CaciFs {
             reply.error(errno(e));
             return;
         }
-        self.open_files.lock().unwrap().remove(&fh);
+        self.open_files.lock().remove(&fh);
         reply.ok();
     }
 

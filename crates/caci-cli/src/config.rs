@@ -189,7 +189,7 @@ impl Config {
         }
 
         if tiers.len() == 1 {
-            return Ok(tiers.into_iter().next().unwrap());
+            return Ok(tiers.into_iter().next().expect("len == 1 guarantees an element"));
         }
 
         let policy = match self.store.write_policy {
@@ -349,6 +349,7 @@ impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use caci_store::{GetRequest, HasRequest, StoreRequest};
 
     #[test]
     fn default_config() {
@@ -358,7 +359,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_yaml() {
+    fn parse_yaml() -> Result<(), Box<dyn std::error::Error>> {
         let yaml = r#"
 store:
   tiers:
@@ -381,7 +382,7 @@ mount:
 metadata:
   path: my-meta.db
 "#;
-        let config: Config = yaml_serde::from_str(yaml).unwrap();
+        let config: Config = yaml_serde::from_str(yaml)?;
         assert_eq!(config.store.tiers.len(), 3);
         assert!(matches!(config.store.tiers[0], TierConfig::Memory { max_blob_size: 1024, .. }));
         assert!(matches!(config.store.tiers[1], TierConfig::File { .. }));
@@ -389,21 +390,23 @@ metadata:
         assert!(matches!(config.store.write_policy, WritePolicyConfig::WriteThrough));
         assert_eq!(config.mount.chunk_size, 32768);
         assert_eq!(config.metadata.path, "my-meta.db");
+        Ok(())
     }
 
     #[test]
-    fn build_single_tier() {
+    fn build_single_tier() -> Result<(), Box<dyn std::error::Error>> {
         let config = Config::default();
         let dir = PathBuf::from("/tmp/opencode/caci_test_config");
         let _ = std::fs::remove_dir_all(&dir);
-        let store = config.build_store(&dir).unwrap();
+        let store = config.build_store(&dir)?;
         // Should work — single file tier
-        let key = store.store(b"test").unwrap();
-        assert!(store.has(&key).unwrap());
+        let key = store.store(&StoreRequest::new(b"test"))?;
+        assert!(store.has(&HasRequest::new(&key))?);
+        Ok(())
     }
 
     #[test]
-    fn build_multi_tier() {
+    fn build_multi_tier() -> Result<(), Box<dyn std::error::Error>> {
         let yaml = r#"
 store:
   tiers:
@@ -414,17 +417,19 @@ store:
       path: blobs
   write_policy: write_through
 "#;
-        let config: Config = yaml_serde::from_str(yaml).unwrap();
+        let config: Config = yaml_serde::from_str(yaml)?;
         let dir = PathBuf::from("/tmp/opencode/caci_test_config_multi");
         let _ = std::fs::remove_dir_all(&dir);
-        let store = config.build_store(&dir).unwrap();
-        let key = store.store(b"multi tier test").unwrap();
-        assert!(store.has(&key).unwrap());
+        let store = config.build_store(&dir)?;
+        let key = store.store(&StoreRequest::new(b"multi tier test"))?;
+        assert!(store.has(&HasRequest::new(&key))?);
+        Ok(())
     }
 
     #[test]
-    fn missing_file_returns_default() {
-        let config = Config::load(Path::new("/nonexistent/caci.yaml")).unwrap();
+    fn missing_file_returns_default() -> Result<(), Box<dyn std::error::Error>> {
+        let config = Config::load(Path::new("/nonexistent/caci.yaml"))?;
         assert_eq!(config.store.tiers.len(), 1);
+        Ok(())
     }
 }

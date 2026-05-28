@@ -15,6 +15,7 @@ use caci_protocol::{
     WirePacket, parse, ref_direct, ref_direct_data, DATA_BUF_MAX,
 };
 use caci_store::{BlobStore, Key};
+use caci_store::{GetRequest, HasRequest, PutRequest, DeleteRequest, StoreRequest};
 
 /// Run the CACI server on the given address.
 /// Blocks (async) until the server is shut down.
@@ -129,7 +130,10 @@ async fn dispatch(
 ) -> anyhow::Result<Vec<u8>> {
     match packet {
         Packet::Key(pkt) => {
-            let pkt_type = PacketType::from_u16(pkt.typ.get()).unwrap();
+            let pkt_type = match PacketType::from_u16(pkt.typ.get()) {
+                Some(t) => t,
+                None => return Ok(err_response(1)),
+            };
             match pkt_type {
                 PacketType::Get => handle_get(store, &pkt.key),
                 PacketType::Has => handle_has(store, &pkt.key),
@@ -160,7 +164,7 @@ async fn dispatch(
 }
 
 fn handle_get(store: &dyn BlobStore, key: &Key) -> anyhow::Result<Vec<u8>> {
-    match store.get(key)? {
+    match store.get(&GetRequest::new(key))? {
         Some(data) => {
             if data.len() <= caci_protocol::REF_DIRECT_MAX_DATA {
                 // Fits in a Direct ref
@@ -182,7 +186,7 @@ fn handle_get(store: &dyn BlobStore, key: &Key) -> anyhow::Result<Vec<u8>> {
 }
 
 fn handle_has(store: &dyn BlobStore, key: &Key) -> anyhow::Result<Vec<u8>> {
-    if store.has(key)? {
+    if store.has(&HasRequest::new(key))? {
         Ok(TypeOnly::new(PacketType::Ok).as_bytes().to_vec())
     } else {
         Ok(TypeOnly::new(PacketType::NotFound).as_bytes().to_vec())
@@ -191,15 +195,15 @@ fn handle_has(store: &dyn BlobStore, key: &Key) -> anyhow::Result<Vec<u8>> {
 
 fn handle_put(store: &dyn BlobStore, key: &Key, data: &[u8]) -> anyhow::Result<Vec<u8>> {
     // Dedup check
-    if store.has(key)? {
+    if store.has(&HasRequest::new(key))? {
         return Ok(TypeOnly::new(PacketType::Ok).as_bytes().to_vec());
     }
-    store.put(key, data)?;
+    store.put(&PutRequest::new(key, data))?;
     Ok(TypeOnly::new(PacketType::Ok).as_bytes().to_vec())
 }
 
 fn handle_store(store: &dyn BlobStore, data: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let key = store.store(data)?;
+    let key = store.store(&StoreRequest::new(data))?;
     // Return the key as inline data
     let reference = ref_direct(&key);
     let pkt = RefPacket::new(PacketType::Data, reference);
@@ -207,7 +211,7 @@ fn handle_store(store: &dyn BlobStore, data: &[u8]) -> anyhow::Result<Vec<u8>> {
 }
 
 fn handle_delete(store: &dyn BlobStore, key: &Key) -> anyhow::Result<Vec<u8>> {
-    if store.delete(key)? {
+    if store.delete(&DeleteRequest::new(key))? {
         Ok(TypeOnly::new(PacketType::Ok).as_bytes().to_vec())
     } else {
         Ok(TypeOnly::new(PacketType::NotFound).as_bytes().to_vec())

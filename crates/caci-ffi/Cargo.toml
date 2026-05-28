@@ -1,0 +1,20 @@
+[package]
+name = "caci-ffi"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+caci-store = { path = "../store/core" }
+caci-store-file = { path = "../store/file" }
+caci-store-mem = { path = "../store/mem" }
+caci-store-pack = { path = "../store/pack" }
+caci-store-tiered = { path = "../store/tiered" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+yaml_serde = "0.10"
+
+[build-dependencies]
+cbindgen = "0.28"

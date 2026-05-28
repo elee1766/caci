@@ -2,6 +2,8 @@
 //!
 //! The 128-byte ref field is self-describing: byte 0 is a ref type discriminant.
 
+use alloc::vec::Vec;
+
 /// 32-byte BLAKE3 digest.
 pub type Key = [u8; 32];
 

@@ -48,7 +48,11 @@ fn decode_snapshot_value(name: &str, buf: &[u8]) -> Option<SnapshotRef> {
     }
     let mut snapshot_key = [0u8; 32];
     snapshot_key.copy_from_slice(&buf[..32]);
-    let created_at = u64::from_le_bytes(buf[32..40].try_into().unwrap());
+    let created_at = u64::from_le_bytes(
+        buf[32..40]
+            .try_into()
+            .expect("slice is exactly 8 bytes"),
+    );
     Some(SnapshotRef {
         name: name.to_string(),
         snapshot_key,
@@ -172,7 +176,7 @@ mod tests {
     use super::*;
     use caci_store::hash;
 
-    fn temp_store() -> MetadataStore {
+    fn temp_store() -> Result<MetadataStore> {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::path::PathBuf::from("/tmp/opencode/caci_test_meta_lmdb")
@@ -180,54 +184,59 @@ mod tests {
         if dir.exists() {
             std::fs::remove_dir_all(&dir).ok();
         }
-        MetadataStore::open(&dir).unwrap()
+        MetadataStore::open(&dir)
     }
 
     #[test]
-    fn head_set_and_get() {
-        let store = temp_store();
+    fn head_set_and_get() -> Result<()> {
+        let store = temp_store()?;
         let key = hash(b"root tree");
-        store.set_head(&key).unwrap();
-        assert_eq!(store.get_head().unwrap(), key);
+        store.set_head(&key)?;
+        assert_eq!(store.get_head()?, key);
+        Ok(())
     }
 
     #[test]
-    fn head_update() {
-        let store = temp_store();
+    fn head_update() -> Result<()> {
+        let store = temp_store()?;
         let key1 = hash(b"root1");
         let key2 = hash(b"root2");
-        store.set_head(&key1).unwrap();
-        store.set_head(&key2).unwrap();
-        assert_eq!(store.get_head().unwrap(), key2);
+        store.set_head(&key1)?;
+        store.set_head(&key2)?;
+        assert_eq!(store.get_head()?, key2);
+        Ok(())
     }
 
     #[test]
-    fn head_not_set() {
-        let store = temp_store();
+    fn head_not_set() -> Result<()> {
+        let store = temp_store()?;
         assert!(matches!(store.get_head(), Err(MetadataError::HeadNotSet)));
+        Ok(())
     }
 
     #[test]
-    fn snapshot_crud() {
-        let store = temp_store();
+    fn snapshot_crud() -> Result<()> {
+        let store = temp_store()?;
         let key = hash(b"snapshot data");
-        store.create_snapshot("v1.0", &key, 1000).unwrap();
-        let snap = store.get_snapshot("v1.0").unwrap();
+        store.create_snapshot("v1.0", &key, 1000)?;
+        let snap = store.get_snapshot("v1.0")?;
         assert_eq!(snap.name, "v1.0");
         assert_eq!(snap.snapshot_key, key);
         assert_eq!(snap.created_at, 1000);
-        let list = store.list_snapshots().unwrap();
+        let list = store.list_snapshots()?;
         assert_eq!(list.len(), 1);
-        assert!(store.delete_snapshot("v1.0").unwrap());
-        assert!(!store.delete_snapshot("v1.0").unwrap());
+        assert!(store.delete_snapshot("v1.0")?);
+        assert!(!store.delete_snapshot("v1.0")?);
+        Ok(())
     }
 
     #[test]
-    fn snapshot_not_found() {
-        let store = temp_store();
+    fn snapshot_not_found() -> Result<()> {
+        let store = temp_store()?;
         assert!(matches!(
             store.get_snapshot("nope"),
             Err(MetadataError::SnapshotNotFound(_))
         ));
+        Ok(())
     }
 }

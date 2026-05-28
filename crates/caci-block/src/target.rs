@@ -1,0 +1,310 @@
+//! ublk target implementation — wires the block device to the CAS store.
+
+use std::rc::Rc;
+use std::sync::Arc;
+
+use caci_store::Mutex;
+use libublk::ctrl::{UblkCtrl, UblkCtrlBuilder};
+use libublk::io::{UblkDev, UblkQueue};
+use libublk::{BufDesc, UblkError, UblkFlags};
+
+use caci_store::BlobStore;
+use caci_store::GetRequest;
+
+use crate::blockptr::BlockPtr;
+use crate::patricia::PatriciaTree;
+
+/// Configuration for the CAS block device.
+pub struct CasBlockConfig {
+    /// Block size in bytes (e.g., 128KB = 131072).
+    pub block_size: u32,
+    /// Device size in bytes.
+    pub dev_size: u64,
+    /// Number of I/O queues.
+    pub nr_queues: u16,
+    /// Queue depth (concurrent I/Os per queue).
+    pub queue_depth: u16,
+}
+
+impl Default for CasBlockConfig {
+    fn default() -> Self {
+        Self {
+            block_size: 128 * 1024,
+            dev_size: 1_u64 << 30, // 1 GB default
+            nr_queues: 1,
+            queue_depth: 64,
+        }
+    }
+}
+
+use caci_store::{Bytes, HasRequest, PutRequest, StoreRequest, hash};
+
+/// Shared state between all queue threads.
+struct SharedState {
+    store: Box<dyn BlobStore + Send + Sync>,
+    tree: Mutex<PatriciaTree>,
+    block_size: u32,
+}
+
+/// Pre-computed zero block for reads of unallocated regions.
+fn zero_block(size: usize) -> Vec<u8> {
+    vec![0u8; size]
+}
+
+/// Run the CAS block device target.
+///
+/// This blocks until the device is stopped (e.g., via Ctrl+C or `kill_dev`).
+pub fn run(
+    store: Box<dyn BlobStore + Send + Sync>,
+    config: CasBlockConfig,
+) -> Result<(), UblkError> {
+    let state = Arc::new(SharedState {
+        store,
+        tree: Mutex::new(PatriciaTree::new()),
+        block_size: config.block_size,
+    });
+
+    let ctrl = Arc::new(
+        UblkCtrlBuilder::default()
+            .name("caci-cas")
+            .nr_queues(config.nr_queues)
+            .depth(config.queue_depth)
+            .io_buf_bytes(1024 * 1024)
+            .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+            .build()?,
+    );
+
+    // Kill device on Ctrl+C — create a fresh control handle on the signal
+    // thread since the io_uring control ring is thread-local.
+    let dev_id = ctrl.dev_info().dev_id as i32;
+    let _ = ctrlc::set_handler(move || {
+        match UblkCtrl::new_simple(dev_id) {
+            Ok(ctrl) => {
+                if let Err(e) = ctrl.kill_dev() {
+                    log::error!("failed to kill device on signal: {e}");
+                }
+            }
+            Err(e) => log::error!("failed to create control handle for shutdown: {e}"),
+        }
+    });
+
+    let dev_size = config.dev_size;
+
+    ctrl.run_target(
+        // Target init
+        move |dev: &mut UblkDev| {
+            dev.set_default_params(dev_size);
+            Ok(())
+        },
+        // Queue handler — runs in a thread per queue
+        move |qid: u16, dev: &UblkDev| {
+            queue_handler(qid, dev, &state);
+        },
+        // Post-start
+        |ctrl| {
+            ctrl.dump();
+        },
+    )?;
+
+    ctrl.del_dev()?;
+    Ok(())
+}
+
+/// Per-queue I/O handler — sync buffered path.
+fn queue_handler(qid: u16, dev: &UblkDev, state: &Arc<SharedState>) {
+    use libublk::io::{UblkIOCtx, BufDescList};
+
+    let state: &'static SharedState = unsafe {
+        &*(Arc::as_ptr(&state.clone()))
+    };
+    let zero: &'static [u8] = {
+        let v = zero_block(state.block_size as usize);
+        Box::leak(v.into_boxed_slice())
+    };
+
+    let bufs_rc = Rc::new(dev.alloc_queue_io_bufs());
+    let bufs = bufs_rc.clone();
+
+    let io_handler = move |q: &UblkQueue, tag: u16, _io: &UblkIOCtx| {
+        let iod = q.get_iod(tag);
+        let op = iod.op_flags & 0xff;
+        let offset = (iod.start_sector << 9) as u64;
+        let bytes = (iod.nr_sectors << 9) as u32;
+
+        let result = match op {
+            libublk::sys::UBLK_IO_OP_READ => handle_read(state, &bufs[tag as usize], offset, bytes, zero),
+            libublk::sys::UBLK_IO_OP_WRITE => handle_write(state, &bufs[tag as usize], offset, bytes),
+            libublk::sys::UBLK_IO_OP_FLUSH => {
+                    match state.store.flush() {
+                        Ok(()) => 0,
+                        Err(e) => { log::error!("flush: {e}"); -libc::EIO }
+                    }
+                }
+            libublk::sys::UBLK_IO_OP_DISCARD => handle_discard(state, offset, bytes),
+            _ => -libc::EINVAL,
+        };
+
+        if let Err(e) = q.complete_io_cmd_unified(
+            tag, BufDesc::Slice(bufs[tag as usize].as_slice()),
+            Ok(libublk::UblkIORes::Result(result)),
+        ) {
+            log::error!("queue {qid} tag {tag}: complete error: {e}");
+        }
+    };
+
+    let queue = UblkQueue::new(qid, dev)
+        .unwrap()
+        .submit_fetch_commands_unified(BufDescList::Slices(Some(&bufs_rc)))
+        .unwrap();
+    queue.wait_and_handle_io(io_handler);
+}
+
+/// Handle a read request.
+///
+/// Looks up each block in the patricia tree, fetches from CAS, copies into buffer.
+fn handle_read(
+    state: &SharedState,
+    buf: &libublk::helpers::IoBuf<u8>,
+    offset: u64,
+    bytes: u32,
+    zero: &[u8],
+) -> i32 {
+    let bs = state.block_size as u64;
+    let start_block = offset / bs;
+    let end_block = (offset + bytes as u64 + bs - 1) / bs;
+    let buf_slice = unsafe {
+        std::slice::from_raw_parts_mut(buf.as_slice().as_ptr() as *mut u8, buf.as_slice().len())
+    };
+
+    let tree = state.tree.lock();
+    let mut buf_offset = 0usize;
+
+    for block_num in start_block..end_block {
+        let block_start = block_num * bs;
+        let inner_off = if block_start < offset {
+            (offset - block_start) as usize
+        } else {
+            0
+        };
+        let inner_end = std::cmp::min(bs as usize, (offset + bytes as u64 - block_start) as usize);
+        let copy_len = inner_end - inner_off;
+
+        match tree.get(block_num) {
+            None | Some(BlockPtr { key: caci_store::ZERO_KEY, .. }) => {
+                buf_slice[buf_offset..buf_offset + copy_len]
+                    .copy_from_slice(&zero[inner_off..inner_off + copy_len]);
+            }
+            Some(bp) => {
+                match state.store.get(&GetRequest::new(&bp.key)) {
+                    Ok(Some(data)) => {
+                        buf_slice[buf_offset..buf_offset + copy_len]
+                            .copy_from_slice(&data[inner_off..inner_off + copy_len]);
+                    }
+                    Ok(None) => {
+                        log::error!("block {block_num}: CAS key not found");
+                        return -libc::EIO;
+                    }
+                    Err(e) => {
+                        log::error!("block {block_num}: CAS error: {e}");
+                        return -libc::EIO;
+                    }
+                }
+            }
+        }
+        buf_offset += copy_len;
+    }
+
+    bytes as i32
+}
+
+/// Handle a write request.
+///
+/// Hashes each block, stores in CAS (dedup skips if already present),
+/// updates the patricia tree.
+fn handle_write(
+    state: &SharedState,
+    buf: &libublk::helpers::IoBuf<u8>,
+    offset: u64,
+    bytes: u32,
+) -> i32 {
+    let bs = state.block_size as u64;
+    let start_block = offset / bs;
+    let end_block = (offset + bytes as u64 + bs - 1) / bs;
+    let buf_slice = buf.as_slice();
+
+    let generation = state.tree.lock().generation();
+    let mut buf_offset = 0usize;
+    let mut new_entries: Vec<(u64, BlockPtr)> = Vec::with_capacity((end_block - start_block) as usize);
+
+    for block_num in start_block..end_block {
+        let block_start = block_num * bs;
+        let inner_off = if block_start < offset {
+            (offset - block_start) as usize
+        } else {
+            0
+        };
+        let inner_end = std::cmp::min(bs as usize, (offset + bytes as u64 - block_start) as usize);
+        let copy_len = inner_end - inner_off;
+        let is_full_block = inner_off == 0 && inner_end == bs as usize;
+
+        let (key, size) = if is_full_block {
+            let slice = &buf_slice[buf_offset..buf_offset + copy_len];
+            let key = hash(slice);
+            // Dedup: skip store if already in CAS
+            if !state.store.has(&HasRequest::new(&key)).unwrap_or(false) {
+                match state.store.put(&PutRequest { key: &key, data: slice, hints: &[], verified: true }) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        log::error!("block {block_num}: CAS store error: {e}");
+                        return -libc::EIO;
+                    }
+                }
+            }
+            (key, copy_len as u32)
+        } else {
+            // Partial write — read-modify-write
+            let mut full_block = match state.tree.lock().get(block_num) {
+                Some(bp) if !bp.is_zero() => {
+                    match state.store.get(&GetRequest::new(&bp.key)) {
+                        Ok(Some(data)) => data.to_vec(),
+                        _ => vec![0u8; bs as usize],
+                    }
+                }
+                _ => vec![0u8; bs as usize],
+            };
+            full_block[inner_off..inner_end]
+                .copy_from_slice(&buf_slice[buf_offset..buf_offset + copy_len]);
+            match state.store.store(&StoreRequest::new(&full_block)) {
+                Ok(k) => (k, full_block.len() as u32),
+                Err(e) => {
+                    log::error!("block {block_num}: CAS store error: {e}");
+                    return -libc::EIO;
+                }
+            }
+        };
+
+        new_entries.push((block_num, BlockPtr::new(key, generation, size)));
+        buf_offset += copy_len;
+    }
+
+    let mut tree = state.tree.lock();
+    for (block_num, bp) in new_entries {
+        tree.insert(block_num, bp);
+    }
+
+    bytes as i32
+}
+
+/// Handle a discard/trim request.
+fn handle_discard(state: &SharedState, offset: u64, bytes: u32) -> i32 {
+    let bs = state.block_size as u64;
+    let start_block = offset / bs;
+    let end_block = (offset + bytes as u64) / bs;
+
+    let mut tree = state.tree.lock();
+    for block_num in start_block..end_block {
+        tree.remove(block_num);
+    }
+
+    0
+}

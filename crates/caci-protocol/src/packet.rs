@@ -3,6 +3,7 @@
 //! All packets are fixed-size (with DataPacket/KeyDataPacket being variable on
 //! the wire but fixed in memory). Bytes 0-1 are always the packet type (LE u16).
 
+use alloc::vec::Vec;
 use core::mem::size_of;
 
 use bytemuck::{Pod, Zeroable, bytes_of, try_from_bytes, try_from_bytes_mut};

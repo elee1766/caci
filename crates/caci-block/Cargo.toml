@@ -1,0 +1,23 @@
+[package]
+name = "caci-block"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "caci-block"
+path = "src/main.rs"
+
+[dependencies]
+caci-store = { path = "../store/core" }
+bytes = "1"
+rustc-hash = "2"
+libublk = "0.4"
+smallvec = "1"
+smol = "2"
+ctrlc = "3"
+libc = "0.2"
+log = "0.4"
+env_logger = "0.11"
+caci-store-file = { path = "../store/file" }
+caci-store-mem = { path = "../store/mem" }
+caci-store-tiered = { path = "../store/tiered" }

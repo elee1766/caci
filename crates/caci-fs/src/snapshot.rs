@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::metadata::MetadataStore;
 use crate::tree;
 use caci_store::{BlobStore, Key, key_to_hex, ZERO_KEY};
+use caci_store::GetRequest;
 
 /// A snapshot with its metadata.
 #[derive(Debug, Clone)]
@@ -111,7 +112,7 @@ fn load_snapshot_info(
     snap_ref: &crate::metadata::SnapshotRef,
 ) -> anyhow::Result<SnapshotInfo> {
     let blob = store
-        .get(&snap_ref.snapshot_key)?
+        .get(&GetRequest::new(&snap_ref.snapshot_key))?
         .ok_or_else(|| anyhow::anyhow!("snapshot blob not found"))?;
     let snap = tree::read_snapshot(&blob)?;
     let root_key = tree::extract_key(snap.root_key())?;
@@ -141,7 +142,7 @@ mod tests {
     use crate::tree::{build_tree, DirEntry, build_inode};
     use std::path::PathBuf;
 
-    fn setup() -> (FileStore, MetadataStore) {
+    fn setup() -> anyhow::Result<(FileStore, MetadataStore)> {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = PathBuf::from("/tmp/opencode/caci_test_snapshot")
@@ -149,54 +150,56 @@ mod tests {
         if dir.exists() {
             std::fs::remove_dir_all(&dir).ok();
         }
-        let store = FileStore::new(dir.join("blobs")).unwrap();
-        let meta = MetadataStore::open(dir.join("meta.db")).unwrap();
-        let root_key = build_tree(&store, &mut []).unwrap();
-        meta.set_head(&root_key).unwrap();
-        (store, meta)
+        let store = FileStore::new(dir.join("blobs"))?;
+        let meta = MetadataStore::open(dir.join("meta.db"))?;
+        let root_key = build_tree(&store, &mut [])?;
+        meta.set_head(&root_key)?;
+        Ok((store, meta))
     }
 
     #[test]
-    fn create_and_list() {
-        let (store, meta) = setup();
-        let snap = create(&store, &meta, "v1", "first snapshot").unwrap();
+    fn create_and_list() -> anyhow::Result<()> {
+        let (store, meta) = setup()?;
+        let snap = create(&store, &meta, "v1", "first snapshot")?;
         assert_eq!(snap.name, "v1");
         assert_eq!(snap.message, "first snapshot");
         assert!(snap.parent_key.is_none());
-        let snaps = list(&store, &meta).unwrap();
+        let snaps = list(&store, &meta)?;
         assert_eq!(snaps.len(), 1);
         assert_eq!(snaps[0].name, "v1");
+        Ok(())
     }
 
     #[test]
-    fn create_multiple_with_parent_chain() {
-        let (store, meta) = setup();
-        let s1 = create(&store, &meta, "v1", "first").unwrap();
-        let s2 = create(&store, &meta, "v2", "second").unwrap();
+    fn create_multiple_with_parent_chain() -> anyhow::Result<()> {
+        let (store, meta) = setup()?;
+        let s1 = create(&store, &meta, "v1", "first")?;
+        let s2 = create(&store, &meta, "v2", "second")?;
         assert!(s1.parent_key.is_none());
         assert_eq!(s2.parent_key, Some(s1.snapshot_key));
+        Ok(())
     }
 
     #[test]
-    fn get_snapshot() {
-        let (store, meta) = setup();
-        create(&store, &meta, "v1", "test").unwrap();
-        let info = get(&store, &meta, "v1").unwrap();
+    fn get_snapshot() -> anyhow::Result<()> {
+        let (store, meta) = setup()?;
+        create(&store, &meta, "v1", "test")?;
+        let info = get(&store, &meta, "v1")?;
         assert_eq!(info.name, "v1");
         assert_eq!(info.message, "test");
+        Ok(())
     }
 
     #[test]
-    fn restore_snapshot() {
-        let (store, meta) = setup();
-        let s1 = create(&store, &meta, "v1", "empty").unwrap();
+    fn restore_snapshot() -> anyhow::Result<()> {
+        let (store, meta) = setup()?;
+        let s1 = create(&store, &meta, "v1", "empty")?;
         let original_root = s1.root_key;
         let data_key = hash(b"hello");
         let inode_key = build_inode(
             &store, 0o100644, 0, 0, 5, 0, 0, 0, 1,
             schema::DataRef::Direct, &data_key, None,
-        )
-        .unwrap();
+        )?;
         let mut entries = vec![DirEntry {
             name: "file.txt".into(),
             file_type: schema::FileType::Regular,
@@ -209,20 +212,22 @@ mod tests {
             data_key,
             inode_key,
         }];
-        let new_root = build_tree(&store, &mut entries).unwrap();
-        meta.set_head(&new_root).unwrap();
-        assert_ne!(meta.get_head().unwrap(), original_root);
-        restore(&store, &meta, "v1").unwrap();
-        assert_eq!(meta.get_head().unwrap(), original_root);
+        let new_root = build_tree(&store, &mut entries)?;
+        meta.set_head(&new_root)?;
+        assert_ne!(meta.get_head()?, original_root);
+        restore(&store, &meta, "v1")?;
+        assert_eq!(meta.get_head()?, original_root);
+        Ok(())
     }
 
     #[test]
-    fn delete_snapshot() {
-        let (store, meta) = setup();
-        create(&store, &meta, "v1", "test").unwrap();
-        assert!(delete(&meta, "v1").unwrap());
-        assert!(!delete(&meta, "v1").unwrap());
-        let snaps = list(&store, &meta).unwrap();
+    fn delete_snapshot() -> anyhow::Result<()> {
+        let (store, meta) = setup()?;
+        create(&store, &meta, "v1", "test")?;
+        assert!(delete(&meta, "v1")?);
+        assert!(!delete(&meta, "v1")?);
+        let snaps = list(&store, &meta)?;
         assert!(snaps.is_empty());
+        Ok(())
     }
 }

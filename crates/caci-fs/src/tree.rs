@@ -4,6 +4,7 @@ use flatbuffers::FlatBufferBuilder;
 
 use crate::generated::caci::fs as schema;
 use caci_store::{BlobStore, Key, ZERO_KEY};
+use caci_store::{GetRequest, StoreRequest};
 
 /// Errors from tree operations.
 #[derive(Debug, thiserror::Error)]
@@ -125,7 +126,7 @@ pub fn build_tree(store: &dyn BlobStore, entries: &mut [DirEntry]) -> Result<Key
     );
     builder.finish(tree, None);
     let data = builder.finished_data();
-    let key = store.store(data)?;
+    let key = store.store(&StoreRequest::new(data))?;
     Ok(key)
 }
 
@@ -164,7 +165,7 @@ pub fn build_inode(
     );
     builder.finish(inode, None);
     let data = builder.finished_data();
-    let key = store.store(data)?;
+    let key = store.store(&StoreRequest::new(data))?;
     Ok(key)
 }
 
@@ -191,7 +192,7 @@ pub fn build_chunk_list(
     );
     builder.finish(chunk_list, None);
     let data = builder.finished_data();
-    let key = store.store(data)?;
+    let key = store.store(&StoreRequest::new(data))?;
     Ok(key)
 }
 
@@ -217,7 +218,7 @@ pub fn build_snapshot(
     );
     builder.finish(snapshot, None);
     let data = builder.finished_data();
-    let key = store.store(data)?;
+    let key = store.store(&StoreRequest::new(data))?;
     Ok(key)
 }
 
@@ -282,7 +283,7 @@ pub fn resolve_path(
     let mut current_tree_key = *root_tree_key;
     for (i, component) in path.iter().enumerate() {
         let tree_data = store
-            .get(&current_tree_key)?
+            .get(&GetRequest::new(&current_tree_key))?
             .ok_or(TreeError::Store(caci_store::StoreError::NotFound))?;
         let tree = read_tree(&tree_data)?;
         let entry = lookup_entry(&tree, component)?;
@@ -304,7 +305,7 @@ mod tests {
     use caci_store::hash;
     use caci_store_file::FileStore;
 
-    fn temp_store() -> FileStore {
+    fn temp_store() -> std::result::Result<FileStore, Box<dyn std::error::Error>> {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::path::PathBuf::from("/tmp/opencode/caci_test_tree")
@@ -312,7 +313,7 @@ mod tests {
         if dir.exists() {
             std::fs::remove_dir_all(&dir).ok();
         }
-        FileStore::new(&dir).unwrap()
+        Ok(FileStore::new(&dir)?)
     }
 
     fn make_file_entry(name: &str, data_key: Key, inode_key: Key) -> DirEntry {
@@ -346,17 +347,17 @@ mod tests {
     }
 
     #[test]
-    fn build_and_read_tree() {
-        let store = temp_store();
+    fn build_and_read_tree() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let store = temp_store()?;
         let inode_key = hash(b"dummy inode");
         let data_key = hash(b"dummy data");
         let mut entries = vec![
             make_file_entry("hello.txt", data_key, inode_key),
             make_file_entry("world.txt", data_key, inode_key),
         ];
-        let tree_key = build_tree(&store, &mut entries).unwrap();
-        let tree_data = store.get(&tree_key).unwrap().unwrap();
-        let parsed = read_tree_entries(&tree_data).unwrap();
+        let tree_key = build_tree(&store, &mut entries)?;
+        let tree_data = store.get(&GetRequest::new(&tree_key))?.ok_or("missing tree blob")?;
+        let parsed = read_tree_entries(&tree_data)?;
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].name, "hello.txt");
         assert_eq!(parsed[1].name, "world.txt");
@@ -365,100 +366,102 @@ mod tests {
         assert_eq!(parsed[0].uid, 1000);
         assert_eq!(parsed[0].data_key, data_key);
         assert_eq!(parsed[0].inode_key, inode_key);
+        Ok(())
     }
 
     #[test]
-    fn build_and_read_inode() {
-        let store = temp_store();
+    fn build_and_read_inode() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let store = temp_store()?;
         let data_key = hash(b"file data");
         let inode_key = build_inode(
             &store,
             0o100644, 1000, 1000, 42, 1_000_000, 2_000_000, 3_000_000, 1,
             schema::DataRef::Direct, &data_key, None,
-        )
-        .unwrap();
-        let inode_data = store.get(&inode_key).unwrap().unwrap();
-        let inode = flatbuffers::root::<schema::Inode>(&inode_data).unwrap();
+        )?;
+        let inode_data = store.get(&GetRequest::new(&inode_key))?.ok_or("missing inode blob")?;
+        let inode = flatbuffers::root::<schema::Inode>(&inode_data)?;
         assert_eq!(inode.mode(), 0o100644);
         assert_eq!(inode.size(), 42);
         assert_eq!(inode.data_ref(), schema::DataRef::Direct);
-        let retrieved_key = extract_key(inode.data_key()).unwrap();
+        let retrieved_key = extract_key(inode.data_key())?;
         assert_eq!(retrieved_key, data_key);
+        Ok(())
     }
 
     #[test]
-    fn build_and_read_chunk_list() {
-        let store = temp_store();
+    fn build_and_read_chunk_list() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let store = temp_store()?;
         let chunk_keys: Vec<Key> = (0..5).map(|i| hash(&[i])).collect();
         let cl_key =
-            build_chunk_list(&store, schema::ChunkAlgorithm::Fixed, 4096, &chunk_keys).unwrap();
-        let cl_data = store.get(&cl_key).unwrap().unwrap();
-        let cl = read_chunk_list(&cl_data).unwrap();
+            build_chunk_list(&store, schema::ChunkAlgorithm::Fixed, 4096, &chunk_keys)?;
+        let cl_data = store.get(&GetRequest::new(&cl_key))?.ok_or("missing chunk list blob")?;
+        let cl = read_chunk_list(&cl_data)?;
         assert_eq!(cl.count(), 5);
         assert_eq!(cl.chunk_size(), 4096);
-        let extracted = extract_chunk_keys(&cl).unwrap();
+        let extracted = extract_chunk_keys(&cl)?;
         assert_eq!(extracted, chunk_keys);
+        Ok(())
     }
 
     #[test]
-    fn build_and_read_snapshot() {
-        let store = temp_store();
+    fn build_and_read_snapshot() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let store = temp_store()?;
         let root_key = hash(b"root tree");
         let snap_key =
-            build_snapshot(&store, &root_key, None, 1_700_000_000_000_000_000, "initial snapshot")
-                .unwrap();
-        let snap_data = store.get(&snap_key).unwrap().unwrap();
-        let snap = read_snapshot(&snap_data).unwrap();
-        assert_eq!(extract_key(snap.root_key()).unwrap(), root_key);
+            build_snapshot(&store, &root_key, None, 1_700_000_000_000_000_000, "initial snapshot")?;
+        let snap_data = store.get(&GetRequest::new(&snap_key))?.ok_or("missing snapshot blob")?;
+        let snap = read_snapshot(&snap_data)?;
+        assert_eq!(extract_key(snap.root_key())?, root_key);
         assert_eq!(snap.message(), Some("initial snapshot"));
+        Ok(())
     }
 
     #[test]
-    fn lookup_entry_in_tree() {
-        let store = temp_store();
+    fn lookup_entry_in_tree() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let store = temp_store()?;
         let inode_key = hash(b"some inode");
         let data_key = hash(b"some data");
         let mut entries = vec![
             make_file_entry("b.txt", data_key, inode_key),
             make_file_entry("a.txt", data_key, inode_key),
         ];
-        let tree_key = build_tree(&store, &mut entries).unwrap();
-        let tree_data = store.get(&tree_key).unwrap().unwrap();
-        let tree = read_tree(&tree_data).unwrap();
-        let entry = lookup_entry(&tree, "a.txt").unwrap();
+        let tree_key = build_tree(&store, &mut entries)?;
+        let tree_data = store.get(&GetRequest::new(&tree_key))?.ok_or("missing tree blob")?;
+        let tree = read_tree(&tree_data)?;
+        let entry = lookup_entry(&tree, "a.txt")?;
         assert_eq!(entry.name(), "a.txt");
-        let de = dir_entry_from_fb(&entry).unwrap();
+        let de = dir_entry_from_fb(&entry)?;
         assert_eq!(de.inode_key, inode_key);
         assert_eq!(de.data_key, data_key);
         assert!(lookup_entry(&tree, "nonexistent").is_err());
+        Ok(())
     }
 
     #[test]
-    fn resolve_nested_path() {
-        let store = temp_store();
+    fn resolve_nested_path() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let store = temp_store()?;
         let file_data = b"file contents";
-        let file_blob_key = store.store(file_data).unwrap();
+        let file_blob_key = store.store(&StoreRequest::new(file_data))?;
         let file_inode_key = build_inode(
             &store,
             0o100644, 0, 0, file_data.len() as u64, 0, 0, 0, 1,
             schema::DataRef::Direct, &file_blob_key, None,
-        )
-        .unwrap();
+        )?;
         let mut sub_entries = vec![
             make_file_entry("file.txt", file_blob_key, file_inode_key),
         ];
-        let sub_tree_key = build_tree(&store, &mut sub_entries).unwrap();
+        let sub_tree_key = build_tree(&store, &mut sub_entries)?;
         let dir_inode_key = build_inode(
             &store,
             0o40755, 0, 0, 0, 0, 0, 0, 2,
             schema::DataRef::Direct, &sub_tree_key, None,
-        )
-        .unwrap();
+        )?;
         let mut root_entries = vec![
             make_dir_entry("subdir", sub_tree_key, dir_inode_key),
         ];
-        let root_tree_key = build_tree(&store, &mut root_entries).unwrap();
-        let resolved = resolve_path(&store, &root_tree_key, &["subdir", "file.txt"]).unwrap();
+        let root_tree_key = build_tree(&store, &mut root_entries)?;
+        let resolved = resolve_path(&store, &root_tree_key, &["subdir", "file.txt"])?;
         assert_eq!(resolved, file_inode_key);
+        Ok(())
     }
 }

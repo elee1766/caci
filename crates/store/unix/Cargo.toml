@@ -1,0 +1,13 @@
+[package]
+name = "caci-store-unix"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+caci-store = { path = "../core" }
+caci-protocol = { path = "../../caci-protocol" }
+libc = "0.2"
+tracing = "0.1"
+
+[dev-dependencies]
+caci-store-file = { path = "../file" }

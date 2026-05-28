@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-caci-store = { path = "../caci-store" }
+caci-store = { path = "../store/core" }
 caci-protocol = { path = "../caci-protocol" }
 anyhow = "1"
 quinn = "0.11"
@@ -13,6 +13,3 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "io-util"] }
 tracing = "0.1"
 
-[dev-dependencies]
-caci-store-file = { path = "../caci-store-file" }
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
