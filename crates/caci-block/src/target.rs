@@ -259,6 +259,8 @@ fn handle_write(
         return bytes as i32;
     }
 
+    use smallvec::SmallVec;
+
     // Build a list of (block_num, buf_start, buf_len, is_full_block) descriptors
     struct BlockDesc {
         block_num: u64,
@@ -269,7 +271,8 @@ fn handle_write(
         is_full: bool,
     }
 
-    let mut descs = Vec::with_capacity(num_blocks);
+    // Stack-allocate for up to 8 blocks (1MB / 128KB). Spills to heap for larger requests.
+    let mut descs: SmallVec<[BlockDesc; 8]> = SmallVec::new();
     let mut buf_offset = 0usize;
     for block_num in start_block..end_block {
         let block_start = block_num * bs;
@@ -281,20 +284,34 @@ fn handle_write(
         buf_offset += copy_len;
     }
 
-    // Phase 1: hash all full blocks in parallel
-    let hashes: Vec<Option<Key>> = descs.par_iter()
-        .map(|d| {
+    // Phase 1: hash blocks. Use rayon for multi-block requests, sequential for single.
+    let mut hashes: SmallVec<[Option<Key>; 8]> = SmallVec::new();
+    if num_blocks > 1 {
+        // Multi-block: hash in parallel
+        let par_hashes: Vec<Option<Key>> = descs.par_iter()
+            .map(|d| {
+                if d.is_full {
+                    Some(hash(&buf_slice[d.buf_start..d.buf_start + d.copy_len]))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        hashes.extend(par_hashes);
+    } else {
+        // Single block: hash inline, no rayon overhead
+        for d in descs.iter() {
             if d.is_full {
-                Some(hash(&buf_slice[d.buf_start..d.buf_start + d.copy_len]))
+                hashes.push(Some(hash(&buf_slice[d.buf_start..d.buf_start + d.copy_len])));
             } else {
-                None // partial blocks need read-modify-write, handle sequentially
+                hashes.push(None);
             }
-        })
-        .collect();
+        }
+    }
 
     // Phase 2: store and build tree entries
     let generation = state.tree.lock().generation();
-    let mut new_entries: Vec<(u64, BlockPtr)> = Vec::with_capacity(num_blocks);
+    let mut new_entries: SmallVec<[(u64, BlockPtr); 8]> = SmallVec::new();
 
     for (i, desc) in descs.iter().enumerate() {
         let (key, size) = if let Some(key) = hashes[i] {
