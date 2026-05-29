@@ -177,18 +177,12 @@ impl PackBackend for LocalBackend {
     }
 
     fn open_pack(&self, pack_id: &str) -> io::Result<Box<dyn PackFile>> {
-        use std::os::unix::io::AsRawFd;
         let path = self.dir.join(format!("{pack_id}.pack"));
         let file = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .open(&path)?;
-        // Pre-allocate space to avoid filesystem metadata updates during writes.
-        // fallocate reserves blocks without zeroing — fast on ext4/btrfs/xfs.
-        unsafe {
-            libc::fallocate(file.as_raw_fd(), 0, 0, 512 * 1024 * 1024);
-        }
         Ok(Box::new(LocalPackFile { file }))
     }
 

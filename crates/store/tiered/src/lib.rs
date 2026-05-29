@@ -10,7 +10,6 @@ use caci_store::{GetRequest, HasRequest, PutRequest, DeleteRequest};
 use caci_store::{StoreRequest, CancelToken, Ctx, StoreError};
 
 /// Write policy for a tiered store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WritePolicy {
     /// Write only to L1 (local).
     WriteLocal,
@@ -18,6 +17,11 @@ pub enum WritePolicy {
     WriteThrough,
     /// Write to L1 immediately, flush to remaining tiers asynchronously.
     WriteBack,
+    /// Custom: function returns true for write-through, false for write-back.
+    /// Called with the data length. Inlined by the compiler for simple predicates.
+    ///
+    /// Example: `WritePolicy::Custom(Box::new(|len| len > 4096))`
+    Custom(Box<dyn Fn(usize) -> bool + Send + Sync>),
 }
 
 /// An entry pending flush to lower tiers.
@@ -79,6 +83,24 @@ impl TieredStore {
         }
     }
 
+    /// Write-back put: write to L1, queue async flush to lower tiers.
+    fn put_write_back(&self, req: &PutRequest) -> Result<()> {
+        if self.tiers[0].has(&HasRequest::new(req.key))? {
+            return Ok(());
+        }
+        self.tiers[0].put(req)?;
+        let mut pending = self.pending.lock();
+        pending.push(PendingWrite {
+            key: *req.key,
+            data: Bytes::copy_from_slice(req.data),
+        });
+        if pending.len() >= 1024 {
+            drop(pending);
+            self.flush_pending();
+        }
+        Ok(())
+    }
+
     /// Start background flush thread for WriteBack mode.
     /// Flushes pending writes every `interval`.
     pub fn start_flush_thread(&mut self, interval: std::time::Duration) {
@@ -132,24 +154,17 @@ impl BlobStore for TieredStore {
                 Ok(())
             }
             WritePolicy::WriteBack => {
-                // Skip if L1 already has it (dedup hit — no copy needed)
-                if self.tiers[0].has(&HasRequest::new(req.key))? {
-                    return Ok(());
+                self.put_write_back(req)
+            }
+            WritePolicy::Custom(ref should_write_through) => {
+                if should_write_through(req.data.len()) {
+                    for tier in &self.tiers {
+                        tier.put(req)?;
+                    }
+                    Ok(())
+                } else {
+                    self.put_write_back(req)
                 }
-                // Write to L1
-                self.tiers[0].put(req)?;
-                // Queue for async flush to lower tiers
-                let mut pending = self.pending.lock();
-                pending.push(PendingWrite {
-                    key: *req.key,
-                    data: Bytes::copy_from_slice(req.data),
-                });
-                // Flush inline if buffer gets large (backpressure)
-                if pending.len() >= 1024 {
-                    drop(pending);
-                    self.flush_pending();
-                }
-                Ok(())
             }
         }
     }

@@ -195,6 +195,7 @@ impl PackWriter {
     }
 
     /// Seal the pack — build index and filter. The pack file is already written.
+    /// Does NOT fsync — caller should use explicit flush() for durability.
     pub fn seal(self) -> SealedPack {
         let mut entries = self.entries_snapshot();
         let keys: Vec<Key> = entries.iter().map(|e| e.key).collect();
@@ -204,7 +205,6 @@ impl PackWriter {
             .unwrap_or_default();
         let entry_count = entries.len();
         let pack_size = self.offset.load(Ordering::Relaxed);
-        let _ = self.file.sync();
         SealedPack {
             index_data,
             filter_data,

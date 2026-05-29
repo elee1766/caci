@@ -76,83 +76,81 @@ fn unlimited_mem() -> MemStore {
     MemStore::new(MemStoreConfig { max_blob_size: 0, max_capacity: 0 })
 }
 
-#[test]
-fn disk_nvme_tiered() {
+fn run_tiered_comparison(label: &str, base: &str) {
     let config = BenchConfig {
         num_blobs: 5000,
         blob_sizes: vec![64, 1024, 4096, 131072],
-        test_random_read: true,
+        test_random_read: false,
     };
 
-    // Mem + FileStore (write-through)
-    let mem_file = TieredStore::two_tier(
-        unlimited_mem(),
-        FileStore::new(&disk_dir(NVME_BASE, "mem-file")).unwrap(),
-        WritePolicy::WriteThrough,
-    );
-    println!("\n=== NVMe: Mem + FileStore (write-through) ===");
-    let mf_results = store_benchmark(&mem_file, &config);
-    print_results("Mem+File (NVMe)", &mf_results);
-
-    // Mem + PackStore (write-through)
-    let mem_pack = TieredStore::two_tier(
-        unlimited_mem(),
-        PackStore::new(&disk_dir(NVME_BASE, "mem-pack"), 512 * 1024 * 1024).unwrap(),
-        WritePolicy::WriteThrough,
-    );
-    println!("=== NVMe: Mem + PackStore (write-through) ===");
-    let mp_results = store_benchmark(&mem_pack, &config);
-    print_results("Mem+Pack (NVMe)", &mp_results);
-
-    // Comparison
-    println!("=== NVMe Tiered: Mem+Pack vs Mem+File ===");
-    println!("{:<30} {:>12} {:>12} {:>8}", "operation", "mem+file", "mem+pack", "ratio");
-    for mf in &mf_results {
-        if let Some(mp) = mp_results.iter().find(|r| r.name == mf.name) {
-            let ratio = mp.ops_per_sec() / mf.ops_per_sec().max(1.0);
-            println!("{:<30} {:>12.0} {:>12.0} {:>7.1}x",
-                mf.name, mf.ops_per_sec(), mp.ops_per_sec(), ratio);
-        }
+    struct Variant {
+        name: &'static str,
+        policy: WritePolicy,
     }
 
-    cleanup();
+    let variants = vec![
+        Variant { name: "WriteThrough", policy: WritePolicy::WriteThrough },
+        Variant { name: "WriteBack", policy: WritePolicy::WriteBack },
+        Variant { name: "Custom(>4KB=WT)", policy: WritePolicy::Custom(Box::new(|len| len > 4096)) },
+        Variant { name: "Custom(>64KB=WT)", policy: WritePolicy::Custom(Box::new(|len| len > 65536)) },
+    ];
+
+    // Baseline: Mem + FileStore (write-through)
+    let mem_file = TieredStore::two_tier(
+        unlimited_mem(),
+        FileStore::new(&disk_dir(base, "baseline-file")).unwrap(),
+        WritePolicy::WriteThrough,
+    );
+    println!("\n=== {label}: Baseline Mem+File (WT) ===");
+    let baseline = store_benchmark(&mem_file, &config);
+    print_results(&format!("Mem+File WT ({label})"), &baseline);
+
+    let mut all_results: Vec<(&str, Vec<BenchResult>)> = vec![("Mem+File WT", baseline.clone())];
+
+    for v in &variants {
+        let store = TieredStore::two_tier(
+            unlimited_mem(),
+            PackStore::new(&disk_dir(base, &format!("pack-{}", v.name)), 512 * 1024 * 1024).unwrap(),
+            match &v.policy {
+                WritePolicy::WriteThrough => WritePolicy::WriteThrough,
+                WritePolicy::WriteBack => WritePolicy::WriteBack,
+                WritePolicy::WriteLocal => WritePolicy::WriteLocal,
+                WritePolicy::Custom(f) => {
+                    // Can't clone Box<dyn Fn>, recreate based on name
+                    match v.name {
+                        "Custom(>4KB=WT)" => WritePolicy::Custom(Box::new(|len| len > 4096)),
+                        "Custom(>64KB=WT)" => WritePolicy::Custom(Box::new(|len| len > 65536)),
+                        _ => WritePolicy::WriteThrough,
+                    }
+                }
+            },
+        );
+        println!("\n=== {label}: Mem+Pack ({}) ===", v.name);
+        let results = store_benchmark(&store, &config);
+        print_results(&format!("Mem+Pack {} ({label})", v.name), &results);
+        all_results.push((v.name, results));
+    }
+
+    // Summary table
+    println!("\n=== {label}: All Variants — seq_write ops/s ===");
+    println!("{:<25} {:>10} {:>10} {:>10} {:>10}", "variant", "64B", "1KB", "4KB", "128KB");
+    for (name, results) in &all_results {
+        let w64 = results.iter().find(|r| r.name == "seq_write_64B").map(|r| r.ops_per_sec()).unwrap_or(0.0);
+        let w1k = results.iter().find(|r| r.name == "seq_write_1024B").map(|r| r.ops_per_sec()).unwrap_or(0.0);
+        let w4k = results.iter().find(|r| r.name == "seq_write_4096B").map(|r| r.ops_per_sec()).unwrap_or(0.0);
+        let w128k = results.iter().find(|r| r.name == "seq_write_131072B").map(|r| r.ops_per_sec()).unwrap_or(0.0);
+        println!("{:<25} {:>10.0} {:>10.0} {:>10.0} {:>10.0}", name, w64, w1k, w4k, w128k);
+    }
 }
 
 #[test]
 fn disk_sata_tiered() {
-    let config = BenchConfig {
-        num_blobs: 5000,
-        blob_sizes: vec![64, 1024, 4096, 131072],
-        test_random_read: true,
-    };
+    run_tiered_comparison("SATA ext4", SATA_BASE);
+    cleanup();
+}
 
-    let mem_file = TieredStore::two_tier(
-        unlimited_mem(),
-        FileStore::new(&disk_dir(SATA_BASE, "mem-file")).unwrap(),
-        WritePolicy::WriteThrough,
-    );
-    println!("\n=== SATA: Mem + FileStore (write-through) ===");
-    let mf_results = store_benchmark(&mem_file, &config);
-    print_results("Mem+File (SATA)", &mf_results);
-
-    let mem_pack = TieredStore::two_tier(
-        unlimited_mem(),
-        PackStore::new(&disk_dir(SATA_BASE, "mem-pack"), 512 * 1024 * 1024).unwrap(),
-        WritePolicy::WriteThrough,
-    );
-    println!("=== SATA: Mem + PackStore (write-through) ===");
-    let mp_results = store_benchmark(&mem_pack, &config);
-    print_results("Mem+Pack (SATA)", &mp_results);
-
-    println!("=== SATA Tiered: Mem+Pack vs Mem+File ===");
-    println!("{:<30} {:>12} {:>12} {:>8}", "operation", "mem+file", "mem+pack", "ratio");
-    for mf in &mf_results {
-        if let Some(mp) = mp_results.iter().find(|r| r.name == mf.name) {
-            let ratio = mp.ops_per_sec() / mf.ops_per_sec().max(1.0);
-            println!("{:<30} {:>12.0} {:>12.0} {:>7.1}x",
-                mf.name, mf.ops_per_sec(), mp.ops_per_sec(), ratio);
-        }
-    }
-
+#[test]
+fn disk_nvme_tiered() {
+    run_tiered_comparison("NVMe ext4", NVME_BASE);
     cleanup();
 }
