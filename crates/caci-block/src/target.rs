@@ -239,53 +239,79 @@ fn handle_read(
 
 /// Handle a write request.
 ///
-/// Hashes each block, stores in CAS (dedup skips if already present),
-/// updates the patricia tree.
+/// Hashes blocks in parallel (rayon), then stores and updates tree sequentially.
 fn handle_write(
     state: &SharedState,
     buf: &libublk::helpers::IoBuf<u8>,
     offset: u64,
     bytes: u32,
 ) -> i32 {
+    use rayon::prelude::*;
+    use caci_store::Key;
+
     let bs = state.block_size as u64;
     let start_block = offset / bs;
     let end_block = (offset + bytes as u64 + bs - 1) / bs;
+    let num_blocks = (end_block - start_block) as usize;
     let buf_slice = buf.as_slice();
 
-    let generation = state.tree.lock().generation();
-    let mut buf_offset = 0usize;
-    let mut new_entries: Vec<(u64, BlockPtr)> = Vec::with_capacity((end_block - start_block) as usize);
+    if num_blocks == 0 {
+        return bytes as i32;
+    }
 
+    // Build a list of (block_num, buf_start, buf_len, is_full_block) descriptors
+    struct BlockDesc {
+        block_num: u64,
+        buf_start: usize,
+        copy_len: usize,
+        inner_off: usize,
+        inner_end: usize,
+        is_full: bool,
+    }
+
+    let mut descs = Vec::with_capacity(num_blocks);
+    let mut buf_offset = 0usize;
     for block_num in start_block..end_block {
         let block_start = block_num * bs;
-        let inner_off = if block_start < offset {
-            (offset - block_start) as usize
-        } else {
-            0
-        };
+        let inner_off = if block_start < offset { (offset - block_start) as usize } else { 0 };
         let inner_end = std::cmp::min(bs as usize, (offset + bytes as u64 - block_start) as usize);
         let copy_len = inner_end - inner_off;
-        let is_full_block = inner_off == 0 && inner_end == bs as usize;
+        let is_full = inner_off == 0 && inner_end == bs as usize;
+        descs.push(BlockDesc { block_num, buf_start: buf_offset, copy_len, inner_off, inner_end, is_full });
+        buf_offset += copy_len;
+    }
 
-        let (key, size) = if is_full_block {
-            let slice = &buf_slice[buf_offset..buf_offset + copy_len];
-            let key = hash(slice);
-            let put_req = PutRequest { key: &key, data: slice, hints: &[], verified: true };
-            // Dedup: skip store if already in CAS
-            if !state.store.has(&HasRequest::new(&key)).unwrap_or(false) {
-                if let Err(e) = state.store.put(&put_req) {
-                    log::error!("block {block_num}: CAS store error: {e}");
-                    return -libc::EIO;
-                }
+    // Phase 1: hash all full blocks in parallel
+    let hashes: Vec<Option<Key>> = descs.par_iter()
+        .map(|d| {
+            if d.is_full {
+                Some(hash(&buf_slice[d.buf_start..d.buf_start + d.copy_len]))
+            } else {
+                None // partial blocks need read-modify-write, handle sequentially
             }
-            // Also store in pinned slab for zero-copy reads
+        })
+        .collect();
+
+    // Phase 2: store and build tree entries
+    let generation = state.tree.lock().generation();
+    let mut new_entries: Vec<(u64, BlockPtr)> = Vec::with_capacity(num_blocks);
+
+    for (i, desc) in descs.iter().enumerate() {
+        let (key, size) = if let Some(key) = hashes[i] {
+            // Full block — hash already computed. put() handles dedup internally.
+            let slice = &buf_slice[desc.buf_start..desc.buf_start + desc.copy_len];
+            let put_req = PutRequest { key: &key, data: slice, hints: &[], verified: true };
+            if let Err(e) = state.store.put(&put_req) {
+                log::error!("block {}: CAS store error: {e}", desc.block_num);
+                return -libc::EIO;
+            }
             if let Some(pinned) = &state.pinned {
                 let _ = pinned.put(&put_req);
             }
-            (key, copy_len as u32)
+            (key, desc.copy_len as u32)
         } else {
             // Partial write — read-modify-write
-            let mut full_block = match state.tree.lock().get(block_num) {
+            let mut full_block = match state.tree.lock().get(desc.block_num) {
                 Some(bp) if !bp.is_zero() => {
                     match state.store.get(&GetRequest::new(&bp.key)) {
                         Ok(Some(data)) => data.to_vec(),
@@ -294,13 +320,13 @@ fn handle_write(
                 }
                 _ => vec![0u8; bs as usize],
             };
-            full_block[inner_off..inner_end]
-                .copy_from_slice(&buf_slice[buf_offset..buf_offset + copy_len]);
+            full_block[desc.inner_off..desc.inner_end]
+                .copy_from_slice(&buf_slice[desc.buf_start..desc.buf_start + desc.copy_len]);
             let req = StoreRequest::new(&full_block);
             let key = match state.store.store(&req) {
                 Ok(k) => k,
                 Err(e) => {
-                    log::error!("block {block_num}: CAS store error: {e}");
+                    log::error!("block {}: CAS store error: {e}", desc.block_num);
                     return -libc::EIO;
                 }
             };
@@ -310,8 +336,7 @@ fn handle_write(
             (key, full_block.len() as u32)
         };
 
-        new_entries.push((block_num, BlockPtr::new(key, generation, size)));
-        buf_offset += copy_len;
+        new_entries.push((desc.block_num, BlockPtr::new(key, generation, size)));
     }
 
     let mut tree = state.tree.lock();

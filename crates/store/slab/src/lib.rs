@@ -167,10 +167,7 @@ impl BlobStore for SlabStore {
 
     fn put(&self, req: &PutRequest) -> Result<()> {
         if req.data.len() > self.slot_size {
-            return Err(StoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("blob size {} exceeds slot size {}", req.data.len(), self.slot_size),
-            )));
+            return Err(StoreError::Io(std::io::Error::other("blob exceeds slot size")));
         }
 
         if !req.verified {
