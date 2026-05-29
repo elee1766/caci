@@ -246,7 +246,7 @@ store:
   write_policy: write_local
 
 mount:
-  chunk_size: 65536  # 64 KB — file chunking size
+  chunk_size: 131072  # 128 KB — file chunking size
 
 metadata:
   path: metadata.db"#

@@ -19,7 +19,7 @@
 //!   write_policy: write_through  # or write_local
 //!
 //! mount:
-//!   chunk_size: 65536  # 64 KB
+//!   chunk_size: 131072  # 128 KB
 //!
 //! metadata:
 //!   path: ./metadata.db

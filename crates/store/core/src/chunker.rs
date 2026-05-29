@@ -4,7 +4,7 @@ use crate::{BlobStore, GetRequest, StoreRequest, Result};
 use crate::types::Key;
 
 /// Default chunk size: 64 KiB.
-pub const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
+pub const DEFAULT_CHUNK_SIZE: usize = 128 * 1024;
 
 /// Result of chunking a file's data.
 pub enum ChunkResult {
