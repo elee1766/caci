@@ -1224,9 +1224,16 @@ impl Filesystem for CaciFs {
         self.cache_entry(ino, &updated);
 
         if let Some((parent_ino, ref entry_name)) = parent_info {
-            if let Err(e) = self.update_entry_full(parent_ino, entry_name, Some(updated.clone())) {
-                reply.error(errno(e));
-                return;
+            // Only update if the entry still exists (may have been unlinked)
+            let still_exists = self.dirty_trees.lock()
+                .get(&parent_ino)
+                .map(|entries| entries.iter().any(|e| e.name == *entry_name))
+                .unwrap_or(true); // if not in dirty tree, assume it exists in CAS
+            if still_exists {
+                if let Err(e) = self.update_entry_full(parent_ino, entry_name, Some(updated.clone())) {
+                    reply.error(errno(e));
+                    return;
+                }
             }
         }
 
