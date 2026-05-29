@@ -1,0 +1,10 @@
+[package]
+name = "caci-store-routed"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+caci-store = { path = "../core" }
+
+[dev-dependencies]
+caci-store-mem = { path = "../mem" }

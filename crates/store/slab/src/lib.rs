@@ -1,12 +1,12 @@
 //! Slab-based blob store with pinned buffer access for zero-copy I/O.
 //!
-//! Uses a pre-allocated mmap'd arena of fixed-size slots. Each slot holds
-//! one blob at a stable virtual address. Consumers can acquire a `BufLease`
-//! that pins the slot (prevents eviction) and provides a raw pointer for
-//! direct I/O — no memcpy needed.
+//! Uses pre-allocated mmap'd arenas of fixed-size slots organized by size class.
+//! Small blobs go to small-slot arenas, chunks go to chunk-sized arenas,
+//! oversized blobs fall back to heap allocation. All entries share a single
+//! index for O(1) lookup regardless of where the data lives.
 //!
-//! Designed for use with ublk zero-copy, io_uring registered buffers,
-//! FUSE passthrough, or any DMA-capable consumer.
+//! Supports `BlobStorePinned` for slab entries — the returned `BufLease` holds
+//! a stable pointer into the mmap'd arena. Heap entries cannot be pinned.
 
 mod arena;
 
@@ -22,143 +22,213 @@ use rustc_hash::FxHashMap;
 
 use arena::Arena;
 
-/// Metadata for a single slot in the slab.
-struct SlotMeta {
-    /// The content-addressed key for the data in this slot.
-    key: Key,
-    /// Size of the data in bytes (may be less than slot_size).
-    len: u32,
-    /// Number of active leases pinning this slot. Slot cannot be evicted
-    /// while refcount > 0. Wrapped in Arc so the release callback can hold a reference.
-    refcount: Arc<AtomicU32>,
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+/// Where a blob's data lives.
+enum Location {
+    /// In a slab arena: (arena index, slot index, data length).
+    Slab {
+        arena_idx: usize,
+        slot_idx: u32,
+        len: u32,
+        refcount: Option<Arc<AtomicU32>>,
+    },
+    /// On the heap (oversized or slab overflow).
+    Heap(Bytes),
+}
+
+/// Metadata stored in the index for each blob.
+struct Entry {
+    location: Location,
     /// LRU generation — higher means more recently used.
     generation: u64,
 }
 
-/// Inner state protected by a mutex.
-struct Inner {
-    /// Map from content key to slot index.
-    index: FxHashMap<Key, u32>,
-    /// Metadata for each slot.
-    slots: Vec<Option<SlotMeta>>,
-    /// Free slot indices.
+impl Entry {
+    fn is_pinned(&self) -> bool {
+        match &self.location {
+            Location::Slab { refcount: Some(rc), .. } => rc.load(Ordering::Relaxed) > 0,
+            _ => false,
+        }
+    }
+
+    fn slab_slot(&self) -> Option<(usize, u32)> {
+        match &self.location {
+            Location::Slab { arena_idx, slot_idx, .. } => Some((*arena_idx, *slot_idx)),
+            _ => None,
+        }
+    }
+}
+
+/// A size class — one arena with fixed-size slots.
+struct SizeClass {
+    arena: Arena,
+    slot_size: usize,
     free: Vec<u32>,
-    /// LRU generation counter.
+}
+
+impl SizeClass {
+    fn new(slot_size: usize, slot_count: u32) -> std::result::Result<Self, std::io::Error> {
+        let arena = Arena::new(slot_size, slot_count)?;
+        let free = (0..slot_count).rev().collect();
+        Ok(Self { arena, slot_size, free })
+    }
+
+    fn alloc(&mut self) -> Option<u32> {
+        self.free.pop()
+    }
+
+    fn dealloc(&mut self, slot_idx: u32) {
+        self.free.push(slot_idx);
+    }
+}
+
+/// Inner state protected by mutex.
+struct Inner {
+    index: FxHashMap<Key, Entry>,
     generation: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+/// Configuration for a single size class.
+pub struct SizeClassConfig {
+    /// Slot size in bytes. Blobs up to this size can use this class.
+    pub slot_size: usize,
+    /// Number of slots in this arena.
+    pub slot_count: u32,
 }
 
 /// Configuration for the slab store.
 pub struct SlabStoreConfig {
-    /// Size of each slot in bytes. All blobs must fit in one slot.
-    pub slot_size: usize,
-    /// Total number of slots.
-    pub slot_count: u32,
+    /// Size classes, ordered by slot_size ascending.
+    pub classes: Vec<SizeClassConfig>,
 }
 
-impl Default for SlabStoreConfig {
-    fn default() -> Self {
+impl SlabStoreConfig {
+    /// Single size class (backwards compatible).
+    pub fn single(slot_size: usize, slot_count: u32) -> Self {
         Self {
-            slot_size: 128 * 1024, // 128KB
-            slot_count: 16384,     // 2GB total
+            classes: vec![SizeClassConfig { slot_size, slot_count }],
+        }
+    }
+
+    /// Two size classes: small metadata + chunk-sized data.
+    pub fn two_class(
+        small_size: usize, small_count: u32,
+        chunk_size: usize, chunk_count: u32,
+    ) -> Self {
+        Self {
+            classes: vec![
+                SizeClassConfig { slot_size: small_size, slot_count: small_count },
+                SizeClassConfig { slot_size: chunk_size, slot_count: chunk_count },
+            ],
         }
     }
 }
 
-/// A slab-based blob store with pinned zero-copy access.
+// ---------------------------------------------------------------------------
+// SlabStore
+// ---------------------------------------------------------------------------
+
+/// A blob store with mmap'd slab arenas and heap overflow.
+///
+/// All entries are indexed by a single HashMap for O(1) lookup.
+/// Slab entries support pinned zero-copy access via `BlobStorePinned`.
 pub struct SlabStore {
-    arena: Arena,
+    classes: Mutex<Vec<SizeClass>>,
+    /// Sorted list of (slot_size, class_index) for fast size-class selection.
+    class_sizes: Vec<(usize, usize)>,
     inner: Mutex<Inner>,
-    slot_size: usize,
 }
 
 impl SlabStore {
-    /// Create a new slab store with the given configuration.
     pub fn new(config: SlabStoreConfig) -> std::result::Result<Self, std::io::Error> {
-        let arena = Arena::new(config.slot_size, config.slot_count)?;
+        let mut classes = Vec::with_capacity(config.classes.len());
+        let mut class_sizes = Vec::with_capacity(config.classes.len());
 
-        let mut slots = Vec::with_capacity(config.slot_count as usize);
-        let mut free = Vec::with_capacity(config.slot_count as usize);
-        for i in (0..config.slot_count).rev() {
-            slots.push(None);
-            free.push(i);
+        for (i, cfg) in config.classes.iter().enumerate() {
+            classes.push(SizeClass::new(cfg.slot_size, cfg.slot_count)?);
+            class_sizes.push((cfg.slot_size, i));
         }
+        class_sizes.sort_by_key(|(size, _)| *size);
 
         Ok(Self {
-            arena,
+            classes: Mutex::new(classes),
+            class_sizes,
             inner: Mutex::new(Inner {
                 index: FxHashMap::default(),
-                slots,
-                free,
                 generation: 0,
             }),
-            slot_size: config.slot_size,
         })
     }
 
-    /// Number of occupied slots.
+    /// Number of stored blobs.
     pub fn len(&self) -> usize {
-        let inner = self.inner.lock();
-        inner.index.len()
+        self.inner.lock().index.len()
     }
 
-    /// Whether the store is empty.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Evict the least recently used unpinned slot. Returns the freed slot index.
-    fn evict_lru(inner: &mut Inner) -> Option<u32> {
-        let mut best: Option<(u32, u64)> = None; // (slot_idx, generation)
-
-        for (&_key, &slot_idx) in &inner.index {
-            if let Some(meta) = &inner.slots[slot_idx as usize] {
-                // Can't evict pinned slots
-                if meta.refcount.load(Ordering::Relaxed) > 0 {
-                    continue;
-                }
-                match best {
-                    None => best = Some((slot_idx, meta.generation)),
-                    Some((_, best_gen)) if meta.generation < best_gen => {
-                        best = Some((slot_idx, meta.generation));
-                    }
-                    _ => {}
-                }
+    /// Find the smallest size class that fits `data_len`.
+    fn class_for_size(&self, data_len: usize) -> Option<usize> {
+        for &(slot_size, class_idx) in &self.class_sizes {
+            if data_len <= slot_size {
+                return Some(class_idx);
             }
         }
-
-        if let Some((slot_idx, _)) = best {
-            // Remove from index
-            if let Some(meta) = &inner.slots[slot_idx as usize] {
-                inner.index.remove(&meta.key);
-            }
-            inner.slots[slot_idx as usize] = None;
-            inner.free.push(slot_idx);
-            Some(slot_idx)
-        } else {
-            None
-        }
+        None
     }
 
-    /// Acquire a free slot, evicting LRU if necessary.
-    fn alloc_slot(inner: &mut Inner) -> Option<u32> {
-        if let Some(idx) = inner.free.pop() {
-            return Some(idx);
+    /// Evict the LRU unpinned slab entry. Returns true if something was evicted.
+    fn evict_lru(inner: &mut Inner, classes: &mut [SizeClass]) -> bool {
+        let mut best: Option<(Key, u64)> = None;
+
+        for (key, entry) in inner.index.iter() {
+            if entry.is_pinned() { continue; }
+            if entry.slab_slot().is_none() { continue; } // don't evict heap entries via LRU
+            match best {
+                None => best = Some((*key, entry.generation)),
+                Some((_, best_gen)) if entry.generation < best_gen => {
+                    best = Some((*key, entry.generation));
+                }
+                _ => {}
+            }
         }
-        // Evict LRU to free a slot
-        Self::evict_lru(inner)
+
+        if let Some((key, _)) = best {
+            if let Some(entry) = inner.index.remove(&key) {
+                if let Location::Slab { arena_idx, slot_idx, .. } = entry.location {
+                    classes[arena_idx].dealloc(slot_idx);
+                }
+                return true;
+            }
+        }
+        false
     }
 }
 
 impl BlobStore for SlabStore {
     fn get(&self, req: &GetRequest) -> Result<Option<Bytes>> {
         let inner = self.inner.lock();
-        let slot_idx = match inner.index.get(req.key) {
-            Some(&idx) => idx,
+        let entry = match inner.index.get(req.key) {
+            Some(e) => e,
             None => return Ok(None),
         };
-        let meta = inner.slots[slot_idx as usize].as_ref().unwrap();
-        let data = self.arena.slot_slice(slot_idx, meta.len as usize);
-        Ok(Some(Bytes::copy_from_slice(data)))
+        match &entry.location {
+            Location::Slab { arena_idx, slot_idx, len, .. } => {
+                let classes = self.classes.lock();
+                let data = classes[*arena_idx].arena.slot_slice(*slot_idx, *len as usize);
+                Ok(Some(Bytes::copy_from_slice(data)))
+            }
+            Location::Heap(data) => Ok(Some(data.clone())),
+        }
     }
 
     fn has(&self, req: &HasRequest) -> Result<bool> {
@@ -166,10 +236,6 @@ impl BlobStore for SlabStore {
     }
 
     fn put(&self, req: &PutRequest) -> Result<()> {
-        if req.data.len() > self.slot_size {
-            return Err(StoreError::Io(std::io::Error::other("blob exceeds slot size")));
-        }
-
         if !req.verified {
             let computed = hash(req.data);
             if computed != *req.key {
@@ -182,55 +248,70 @@ impl BlobStore for SlabStore {
 
         let mut inner = self.inner.lock();
 
-        // Dedup
+        // Dedup — single lookup
         if inner.index.contains_key(req.key) {
-            // Touch LRU
-            let slot_idx = inner.index[req.key];
             inner.generation += 1;
             let new_gen = inner.generation;
-            if let Some(meta) = inner.slots[slot_idx as usize].as_mut() {
-                meta.generation = new_gen;
-            }
+            inner.index.get_mut(req.key).unwrap().generation = new_gen;
             return Ok(());
         }
 
-        // Allocate slot
-        let slot_idx = match Self::alloc_slot(&mut inner) {
-            Some(idx) => idx,
-            None => return Err(StoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::OutOfMemory,
-                "all slots pinned, cannot evict",
-            ))),
-        };
-
-        // Copy data into arena slot
-        let slot = self.arena.slot_mut(slot_idx, self.slot_size);
-        slot[..req.data.len()].copy_from_slice(req.data);
-
         inner.generation += 1;
-        inner.slots[slot_idx as usize] = Some(SlotMeta {
-            key: *req.key,
-            len: req.data.len() as u32,
-            refcount: Arc::new(AtomicU32::new(0)),
-            generation: inner.generation,
-        });
-        inner.index.insert(*req.key, slot_idx);
+        let generation = inner.generation;
 
+        // Try to allocate a slab slot
+        if let Some(class_idx) = self.class_for_size(req.data.len()) {
+            let mut classes = self.classes.lock();
+
+            // Try alloc, evict LRU if needed
+            let slot_idx = if let Some(idx) = classes[class_idx].alloc() {
+                idx
+            } else if Self::evict_lru(&mut inner, &mut classes) {
+                // Retry after eviction
+                classes[class_idx].alloc().unwrap_or_else(|| {
+                    // All slots still occupied (pinned) — fall through to heap
+                    u32::MAX
+                })
+            } else {
+                u32::MAX
+            };
+
+            if slot_idx != u32::MAX {
+                let slot = classes[class_idx].arena.slot_mut(slot_idx, req.data.len());
+                slot.copy_from_slice(req.data);
+
+                inner.index.insert(*req.key, Entry {
+                    location: Location::Slab {
+                        arena_idx: class_idx,
+                        slot_idx,
+                        len: req.data.len() as u32,
+                        refcount: None,
+                    },
+                    generation,
+                });
+                return Ok(());
+            }
+        }
+
+        // Heap fallback — either no matching size class or slabs full
+        inner.index.insert(*req.key, Entry {
+            location: Location::Heap(Bytes::copy_from_slice(req.data)),
+            generation,
+        });
         Ok(())
     }
 
     fn delete(&self, req: &DeleteRequest) -> Result<bool> {
         let mut inner = self.inner.lock();
-        if let Some(slot_idx) = inner.index.remove(req.key) {
-            if let Some(meta) = &inner.slots[slot_idx as usize] {
-                if meta.refcount.load(Ordering::Relaxed) > 0 {
-                    // Can't delete pinned slot — put it back
-                    inner.index.insert(*req.key, slot_idx);
-                    return Ok(false);
-                }
+        if let Some(entry) = inner.index.get(req.key) {
+            if entry.is_pinned() {
+                return Ok(false);
             }
-            inner.slots[slot_idx as usize] = None;
-            inner.free.push(slot_idx);
+        }
+        if let Some(entry) = inner.index.remove(req.key) {
+            if let Location::Slab { arena_idx, slot_idx, .. } = entry.location {
+                self.classes.lock()[arena_idx].dealloc(slot_idx);
+            }
             Ok(true)
         } else {
             Ok(false)
@@ -240,26 +321,31 @@ impl BlobStore for SlabStore {
 
 impl BlobStorePinned for SlabStore {
     fn get_pinned(&self, req: &GetRequest) -> Result<Option<BufLease>> {
-        let inner = self.inner.lock();
-        let slot_idx = match inner.index.get(req.key) {
-            Some(&idx) => idx,
+        let mut inner = self.inner.lock();
+        let entry = match inner.index.get_mut(req.key) {
+            Some(e) => e,
             None => return Ok(None),
         };
 
-        let meta = inner.slots[slot_idx as usize].as_ref().unwrap();
-        let len = meta.len as usize;
+        match &mut entry.location {
+            Location::Slab { arena_idx, slot_idx, len, refcount } => {
+                let rc = refcount
+                    .get_or_insert_with(|| Arc::new(AtomicU32::new(0)))
+                    .clone();
+                rc.fetch_add(1, Ordering::Relaxed);
 
-        // Increment refcount to pin
-        meta.refcount.fetch_add(1, Ordering::Relaxed);
+                let classes = self.classes.lock();
+                let ptr = classes[*arena_idx].arena.slot_ptr(*slot_idx);
+                let data_len = *len as usize;
 
-        let ptr = self.arena.slot_ptr(slot_idx);
-        let refcount = meta.refcount.clone(); // Arc clone — no heap alloc
-
-        let lease = unsafe {
-            BufLease::new(ptr, len, refcount)
-        };
-
-        Ok(Some(lease))
+                let lease = unsafe { BufLease::new(ptr, data_len, rc) };
+                Ok(Some(lease))
+            }
+            Location::Heap(_) => {
+                // Heap entries can't be pinned — pointer isn't stable
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -271,10 +357,14 @@ mod tests {
     type E = Box<dyn std::error::Error>;
 
     fn store() -> SlabStore {
-        SlabStore::new(SlabStoreConfig {
-            slot_size: 4096,
-            slot_count: 16,
-        }).unwrap()
+        SlabStore::new(SlabStoreConfig::single(4096, 16)).unwrap()
+    }
+
+    fn two_class_store() -> SlabStore {
+        SlabStore::new(SlabStoreConfig::two_class(
+            256, 64,      // small: 256B slots x 64
+            131072, 16,   // large: 128KB slots x 16
+        )).unwrap()
     }
 
     #[test]
@@ -307,7 +397,6 @@ mod tests {
         let lease = s.get_pinned(&GetRequest::new(&key))?.unwrap();
         assert_eq!(&lease[..data.len()], data);
 
-        // Pointer should be stable
         let ptr1 = lease.as_ptr();
         drop(lease);
 
@@ -319,22 +408,69 @@ mod tests {
 
     #[test]
     fn eviction_respects_pins() -> std::result::Result<(), E> {
-        let s = SlabStore::new(SlabStoreConfig {
-            slot_size: 64,
-            slot_count: 2,
-        })?;
+        let s = SlabStore::new(SlabStoreConfig::single(64, 2))?;
 
         let key1 = s.store(&StoreRequest::new(b"first"))?;
         let key2 = s.store(&StoreRequest::new(b"second"))?;
 
-        // Pin key1
         let _lease = s.get_pinned(&GetRequest::new(&key1))?.unwrap();
 
-        // Fill store — should evict key2 (unpinned), not key1 (pinned)
         let key3 = s.store(&StoreRequest::new(b"third"))?;
         assert!(s.has(&HasRequest::new(&key1))?, "pinned key1 should survive");
         assert!(!s.has(&HasRequest::new(&key2))?, "unpinned key2 should be evicted");
         assert!(s.has(&HasRequest::new(&key3))?);
+        Ok(())
+    }
+
+    #[test]
+    fn heap_overflow() -> std::result::Result<(), E> {
+        let s = SlabStore::new(SlabStoreConfig::single(64, 2))?;
+
+        // Fill slab
+        let k1 = s.store(&StoreRequest::new(b"one"))?;
+        let k2 = s.store(&StoreRequest::new(b"two"))?;
+        let _l1 = s.get_pinned(&GetRequest::new(&k1))?;
+        let _l2 = s.get_pinned(&GetRequest::new(&k2))?;
+
+        // Both pinned, slab full — should overflow to heap
+        let k3 = s.store(&StoreRequest::new(b"three"))?;
+        assert!(s.has(&HasRequest::new(&k3))?);
+        let got = s.get(&GetRequest::new(&k3))?.unwrap();
+        assert_eq!(&got[..], b"three");
+
+        // Heap entries can't be pinned
+        assert!(s.get_pinned(&GetRequest::new(&k3))?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_goes_to_heap() -> std::result::Result<(), E> {
+        let s = SlabStore::new(SlabStoreConfig::single(64, 16))?;
+        let big = vec![0xAA; 128]; // bigger than 64-byte slots
+        let key = s.store(&StoreRequest::new(&big))?;
+        let got = s.get(&GetRequest::new(&key))?.unwrap();
+        assert_eq!(&got[..], &big[..]);
+        // Can't pin heap entries
+        assert!(s.get_pinned(&GetRequest::new(&key))?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn two_size_classes() -> std::result::Result<(), E> {
+        let s = two_class_store();
+
+        // Small blob → small slab
+        let small_key = s.store(&StoreRequest::new(b"tiny"))?;
+        assert!(s.get_pinned(&GetRequest::new(&small_key))?.is_some());
+
+        // Large blob → large slab
+        let big = vec![0xBB; 65536];
+        let big_key = s.store(&StoreRequest::new(&big))?;
+        assert!(s.get_pinned(&GetRequest::new(&big_key))?.is_some());
+
+        // Both retrievable from single index
+        assert!(s.has(&HasRequest::new(&small_key))?);
+        assert!(s.has(&HasRequest::new(&big_key))?);
         Ok(())
     }
 
@@ -354,6 +490,18 @@ mod tests {
         let _lease = s.get_pinned(&GetRequest::new(&key))?.unwrap();
         assert!(!s.delete(&DeleteRequest::new(&key))?, "should not delete pinned slot");
         assert!(s.has(&HasRequest::new(&key))?);
+        Ok(())
+    }
+
+    #[test]
+    fn various_sizes() -> std::result::Result<(), E> {
+        let s = two_class_store();
+        for size in [1, 16, 64, 128, 255, 256, 1024, 4096, 65536, 131072] {
+            let data: Vec<u8> = (0..size).map(|i| (i % 256) as u8).collect();
+            let key = s.store(&StoreRequest::new(&data))?;
+            let got = s.get(&GetRequest::new(&key))?.ok_or("missing")?;
+            assert_eq!(&got[..], &data[..], "roundtrip failed for size={size}");
+        }
         Ok(())
     }
 }

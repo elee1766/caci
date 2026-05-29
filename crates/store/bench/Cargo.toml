@@ -1,0 +1,15 @@
+[package]
+name = "caci-store-bench"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+caci-store = { path = "../core" }
+
+[dev-dependencies]
+caci-store-file = { path = "../file" }
+caci-store-mem = { path = "../mem" }
+caci-store-slab = { path = "../slab" }
+caci-store-tiered = { path = "../tiered" }
+caci-store-routed = { path = "../routed" }
+caci-store-pack = { path = "../pack" }

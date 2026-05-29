@@ -1,6 +1,7 @@
 //! CACI Store — content-addressed blob storage core types and traits.
 
 pub mod chunker;
+pub mod ctx;
 pub mod sync;
 pub mod types;
 
@@ -9,6 +10,7 @@ pub use bytes::Bytes;
 // Re-export key types at crate root
 pub use types::{Key, ZERO_KEY, hash, key_to_hex, key_from_hex, key_to_ino};
 pub use sync::Mutex;
+pub use ctx::{CancelToken, Ctx};
 
 /// Errors from blob store operations.
 #[derive(Debug, thiserror::Error)]
@@ -19,6 +21,8 @@ pub enum StoreError {
     NotFound,
     #[error("key mismatch: expected {expected}, got {actual}")]
     KeyMismatch { expected: String, actual: String },
+    #[error("operation cancelled")]
+    Cancelled,
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -31,11 +35,20 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 #[derive(Debug, Clone)]
 pub struct GetRequest<'a> {
     pub key: &'a Key,
+    /// Request context (cancellation, deadline). Defaults to a never-cancelled
+    /// background context when constructed via [`GetRequest::new`].
+    pub ctx: &'a Ctx,
 }
 
 impl<'a> GetRequest<'a> {
     pub fn new(key: &'a Key) -> Self {
-        Self { key }
+        Self { key, ctx: Ctx::shared() }
+    }
+
+    /// Attach a request context (builder style).
+    pub fn with_ctx(mut self, ctx: &'a Ctx) -> Self {
+        self.ctx = ctx;
+        self
     }
 }
 
@@ -43,11 +56,18 @@ impl<'a> GetRequest<'a> {
 #[derive(Debug, Clone)]
 pub struct HasRequest<'a> {
     pub key: &'a Key,
+    pub ctx: &'a Ctx,
 }
 
 impl<'a> HasRequest<'a> {
     pub fn new(key: &'a Key) -> Self {
-        Self { key }
+        Self { key, ctx: Ctx::shared() }
+    }
+
+    /// Attach a request context (builder style).
+    pub fn with_ctx(mut self, ctx: &'a Ctx) -> Self {
+        self.ctx = ctx;
+        self
     }
 }
 
@@ -64,15 +84,22 @@ pub struct PutRequest<'a> {
     pub data: &'a [u8],
     pub hints: &'a [u8],
     pub verified: bool,
+    pub ctx: &'a Ctx,
 }
 
 impl<'a> PutRequest<'a> {
     pub fn new(key: &'a Key, data: &'a [u8]) -> Self {
-        Self { key, data, hints: &[], verified: false }
+        Self { key, data, hints: &[], verified: false, ctx: Ctx::shared() }
     }
 
     pub fn with_hints(key: &'a Key, data: &'a [u8], hints: &'a [u8]) -> Self {
-        Self { key, data, hints, verified: false }
+        Self { key, data, hints, verified: false, ctx: Ctx::shared() }
+    }
+
+    /// Attach a request context (builder style).
+    pub fn with_ctx(mut self, ctx: &'a Ctx) -> Self {
+        self.ctx = ctx;
+        self
     }
 }
 
@@ -84,15 +111,22 @@ impl<'a> PutRequest<'a> {
 pub struct StoreRequest<'a> {
     pub data: &'a [u8],
     pub hints: &'a [u8],
+    pub ctx: &'a Ctx,
 }
 
 impl<'a> StoreRequest<'a> {
     pub fn new(data: &'a [u8]) -> Self {
-        Self { data, hints: &[] }
+        Self { data, hints: &[], ctx: Ctx::shared() }
     }
 
     pub fn with_hints(data: &'a [u8], hints: &'a [u8]) -> Self {
-        Self { data, hints }
+        Self { data, hints, ctx: Ctx::shared() }
+    }
+
+    /// Attach a request context (builder style).
+    pub fn with_ctx(mut self, ctx: &'a Ctx) -> Self {
+        self.ctx = ctx;
+        self
     }
 }
 
@@ -100,11 +134,18 @@ impl<'a> StoreRequest<'a> {
 #[derive(Debug, Clone)]
 pub struct DeleteRequest<'a> {
     pub key: &'a Key,
+    pub ctx: &'a Ctx,
 }
 
 impl<'a> DeleteRequest<'a> {
     pub fn new(key: &'a Key) -> Self {
-        Self { key }
+        Self { key, ctx: Ctx::shared() }
+    }
+
+    /// Attach a request context (builder style).
+    pub fn with_ctx(mut self, ctx: &'a Ctx) -> Self {
+        self.ctx = ctx;
+        self
     }
 }
 
@@ -125,6 +166,7 @@ pub trait BlobStore {
             data: req.data,
             hints: req.hints,
             verified: true,
+            ctx: req.ctx,
         })?;
         Ok(key)
     }

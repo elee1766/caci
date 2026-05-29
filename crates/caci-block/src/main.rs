@@ -11,10 +11,8 @@ fn main() {
 
     // Single slab store: mmap'd arena with pre-faulted pages.
     // No heap allocation per block, no page faults on the hot path.
-    let slab = SlabStore::new(SlabStoreConfig {
-        slot_size: block_size,
-        slot_count,
-    }).expect("create slab store");
+    let slab = SlabStore::new(SlabStoreConfig::single(block_size, slot_count))
+        .expect("create slab store");
 
     let nr_cpus = std::thread::available_parallelism()
         .map(|n| n.get() as u16)

@@ -7,7 +7,7 @@ use std::thread;
 use caci_store::{BlobStore, Bytes, Key, Mutex, Result};
 use caci_store::{GetRequest, HasRequest, PutRequest, DeleteRequest};
 #[cfg(test)]
-use caci_store::StoreRequest;
+use caci_store::{StoreRequest, CancelToken, Ctx, StoreError};
 
 /// Write policy for a tiered store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +98,7 @@ impl TieredStore {
 impl BlobStore for TieredStore {
     fn get(&self, req: &GetRequest) -> Result<Option<Bytes>> {
         for (i, tier) in self.tiers.iter().enumerate() {
+            req.ctx.check()?;
             match tier.get(req)? {
                 Some(data) => {
                     for promote_tier in &self.tiers[..i] {
@@ -113,6 +114,7 @@ impl BlobStore for TieredStore {
 
     fn has(&self, req: &HasRequest) -> Result<bool> {
         for tier in &self.tiers {
+            req.ctx.check()?;
             if tier.has(req)? {
                 return Ok(true);
             }
@@ -285,6 +287,27 @@ mod tests {
         assert!(tiered.get(&GetRequest::new(&missing))?.is_none());
         assert!(!tiered.has(&HasRequest::new(&missing))?);
         Ok(())
+    }
+
+    #[test]
+    fn cancelled_ctx_short_circuits_get() -> std::result::Result<(), E> {
+        let l1 = temp_file_store("l1")?;
+        let l2 = temp_file_store("l2")?;
+        let data = b"present in l2";
+        let key = l2.store(&StoreRequest::new(data))?;
+        let tiered = TieredStore::two_tier(l1, l2, WritePolicy::WriteLocal);
+
+        // A cancelled context must make get() bail before consulting any tier,
+        // even though the blob is genuinely present in L2.
+        let token = CancelToken::new();
+        token.cancel();
+        let ctx = Ctx::background().with_cancel(token);
+        let req = GetRequest::new(&key).with_ctx(&ctx);
+
+        match tiered.get(&req) {
+            Err(StoreError::Cancelled) => Ok(()),
+            other => Err(format!("expected Cancelled, got {other:?}").into()),
+        }
     }
 
     #[test]

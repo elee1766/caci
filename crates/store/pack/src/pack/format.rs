@@ -4,9 +4,12 @@ use caci_store::Key;
 
 pub const PACK_MAGIC: &[u8; 8] = b"CACIPAK\0";
 pub const INDEX_MAGIC: &[u8; 8] = b"CACIIDX\0";
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 pub const PACK_HEADER_SIZE: usize = 16;
+/// Index header (16B) + hash table (65536 × 4B = 256KB).
 pub const INDEX_HEADER_SIZE: usize = 16;
+pub const INDEX_HASH_TABLE_BUCKETS: usize = 65536;
+pub const INDEX_HASH_TABLE_SIZE: usize = INDEX_HASH_TABLE_BUCKETS * 4;
 pub const PACK_ENTRY_HEADER_SIZE: usize = 36;
 pub const INDEX_ENTRY_SIZE: usize = 44;
 
@@ -75,17 +78,48 @@ pub fn read_pack_entry(buf: &[u8], offset: u64, length: u32) -> Option<(Key, &[u
     Some((key, &buf[data_start..data_end]))
 }
 
+/// Extract the hash table bucket from a key. Since the key IS a BLAKE3 hash,
+/// the first two bytes are already uniformly distributed — no re-hashing needed.
+#[inline]
+pub fn key_bucket(key: &Key) -> usize {
+    u16::from_le_bytes([key[0], key[1]]) as usize
+}
+
 pub fn build_index(entries: &mut [IndexEntry]) -> Vec<u8> {
-    entries.sort_by(|a, b| a.key.cmp(&b.key));
-    let mut buf = Vec::with_capacity(INDEX_HEADER_SIZE + entries.len() * INDEX_ENTRY_SIZE);
+    // Sort entries by bucket (key prefix) for locality
+    entries.sort_by(|a, b| key_bucket(&a.key).cmp(&key_bucket(&b.key)));
+
+    let total_size = INDEX_HEADER_SIZE + INDEX_HASH_TABLE_SIZE + entries.len() * INDEX_ENTRY_SIZE;
+    let mut buf = Vec::with_capacity(total_size);
+
+    // Header
     buf.extend_from_slice(INDEX_MAGIC);
     buf.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
     buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+
+    // Build hash table: each bucket stores the index of its first entry (or u32::MAX if empty)
+    let entries_base = INDEX_HEADER_SIZE + INDEX_HASH_TABLE_SIZE;
+    let mut table = vec![u32::MAX; INDEX_HASH_TABLE_BUCKETS];
+
+    for (i, entry) in entries.iter().enumerate() {
+        let bucket = key_bucket(&entry.key);
+        if table[bucket] == u32::MAX {
+            table[bucket] = i as u32;
+        }
+    }
+
+    // Write hash table
+    for &offset in &table {
+        buf.extend_from_slice(&offset.to_le_bytes());
+    }
+
+    // Write entries
     for entry in entries.iter() {
         buf.extend_from_slice(&entry.key);
         buf.extend_from_slice(&entry.offset.to_le_bytes());
-        buf.extend_from_slice(&(entry.length).to_le_bytes());
+        buf.extend_from_slice(&entry.length.to_le_bytes());
     }
+
     buf
 }
 
@@ -106,32 +140,43 @@ pub fn validate_index_header(buf: &[u8]) -> Result<u32, &'static str> {
 
 pub fn search_index(buf: &[u8], key: &Key) -> Option<BlobLocation> {
     let count = validate_index_header(buf).ok()? as usize;
-    let entries_start = INDEX_HEADER_SIZE;
+    let table_start = INDEX_HEADER_SIZE;
+    let entries_start = table_start + INDEX_HASH_TABLE_SIZE;
     let expected_len = entries_start + count * INDEX_ENTRY_SIZE;
     if buf.len() < expected_len {
         return None;
     }
 
-    let mut lo = 0usize;
-    let mut hi = count;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let entry_offset = entries_start + mid * INDEX_ENTRY_SIZE;
+    // Look up bucket
+    let bucket = key_bucket(key);
+    let table_off = table_start + bucket * 4;
+    let first_entry = u32::from_le_bytes(buf[table_off..table_off + 4].try_into().unwrap());
+    if first_entry == u32::MAX {
+        return None; // empty bucket
+    }
+
+    // Scan entries in this bucket (same prefix, sorted by bucket)
+    let mut idx = first_entry as usize;
+    while idx < count {
+        let entry_off = entries_start + idx * INDEX_ENTRY_SIZE;
         let mut entry_key = [0u8; 32];
-        entry_key.copy_from_slice(&buf[entry_offset..entry_offset + 32]);
-        match entry_key.cmp(key) {
-            std::cmp::Ordering::Equal => {
-                let offset = u64::from_le_bytes(
-                    buf[entry_offset + 32..entry_offset + 40].try_into().unwrap(),
-                );
-                let length = u32::from_le_bytes(
-                    buf[entry_offset + 40..entry_offset + 44].try_into().unwrap(),
-                );
-                return Some(BlobLocation { offset, length });
-            }
-            std::cmp::Ordering::Less => lo = mid + 1,
-            std::cmp::Ordering::Greater => hi = mid,
+        entry_key.copy_from_slice(&buf[entry_off..entry_off + 32]);
+
+        // Check if still in same bucket
+        if key_bucket(&entry_key) != bucket {
+            break;
         }
+
+        if entry_key == *key {
+            let offset = u64::from_le_bytes(
+                buf[entry_off + 32..entry_off + 40].try_into().unwrap(),
+            );
+            let length = u32::from_le_bytes(
+                buf[entry_off + 40..entry_off + 44].try_into().unwrap(),
+            );
+            return Some(BlobLocation { offset, length });
+        }
+        idx += 1;
     }
     None
 }

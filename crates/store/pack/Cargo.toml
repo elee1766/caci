@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+arc-swap = "1"
 caci-store = { path = "../core" }
+hashbrown = "0.15"
+libc = "0.2"
 tracing = "0.1"
 xorf = { version = "0.12", features = ["serde"] }

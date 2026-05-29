@@ -317,7 +317,7 @@ fn handle_write(
         let (key, size) = if let Some(key) = hashes[i] {
             // Full block — hash already computed. put() handles dedup internally.
             let slice = &buf_slice[desc.buf_start..desc.buf_start + desc.copy_len];
-            let put_req = PutRequest { key: &key, data: slice, hints: &[], verified: true };
+            let put_req = PutRequest { key: &key, data: slice, hints: &[], verified: true, ctx: caci_store::Ctx::shared() };
             if let Err(e) = state.store.put(&put_req) {
                 log::error!("block {}: CAS store error: {e}", desc.block_num);
                 return -libc::EIO;
@@ -348,7 +348,7 @@ fn handle_write(
                 }
             };
             if let Some(pinned) = &state.pinned {
-                let _ = pinned.put(&PutRequest { key: &key, data: &full_block, hints: &[], verified: true });
+                let _ = pinned.put(&PutRequest { key: &key, data: &full_block, hints: &[], verified: true, ctx: caci_store::Ctx::shared() });
             }
             (key, full_block.len() as u32)
         };
