@@ -153,6 +153,88 @@ pub trait BlobStoreFd: BlobStore {
     fn blob_fd(&self, key: &Key) -> Option<(std::os::unix::io::OwnedFd, u64)>;
 }
 
+/// A lease on a pinned buffer in a store. The underlying memory address is
+/// stable and won't be evicted or relocated while this guard is alive.
+///
+/// This enables zero-copy I/O: ublk, io_uring, RDMA, or any DMA-capable
+/// consumer can read directly from the returned pointer without copying.
+///
+/// Dropping the lease decrements the refcount, allowing the slot to be evicted.
+pub struct BufLease {
+    ptr: *const u8,
+    len: usize,
+    /// Refcount to decrement on drop. Arc ensures Send + Sync.
+    refcount: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+// Safety: BufLease holds a pinned reference — the memory won't move
+// while the lease is alive. The store guarantees this via refcounting.
+unsafe impl Send for BufLease {}
+unsafe impl Sync for BufLease {}
+
+impl BufLease {
+    /// Create a new buffer lease from a pinned slot.
+    ///
+    /// # Safety
+    /// The caller must guarantee that `ptr` points to `len` bytes of valid
+    /// memory that will remain at the same address while any clone of
+    /// `refcount` has a non-zero value.
+    pub unsafe fn new(
+        ptr: *const u8,
+        len: usize,
+        refcount: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    ) -> Self {
+        Self { ptr, len, refcount }
+    }
+
+    /// Raw pointer to the pinned buffer. Stable for the lifetime of this lease.
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr
+    }
+
+    /// Length of the buffer in bytes.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the buffer is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Drop for BufLease {
+    fn drop(&mut self) {
+        self.refcount.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl std::ops::Deref for BufLease {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl AsRef<[u8]> for BufLease {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+/// Optional extension trait for stores that can provide pinned, zero-copy
+/// access to blob data. The returned `BufLease` holds a reference that
+/// prevents the buffer from being evicted or relocated.
+///
+/// This is the memory-buffer equivalent of `BlobStorePath` (file path for
+/// kernel passthrough) and `BlobStoreFd` (fd for SCM_RIGHTS).
+pub trait BlobStorePinned: BlobStore {
+    /// Get a pinned reference to a blob's data. The returned `BufLease`
+    /// provides a stable pointer that can be used for zero-copy I/O.
+    /// Returns None if the blob doesn't exist or can't be pinned.
+    fn get_pinned(&self, req: &GetRequest) -> Result<Option<BufLease>>;
+}
+
 /// Blanket impl: `Box<dyn BlobStore>` delegates to the inner store.
 impl<T: BlobStore + ?Sized> BlobStore for Box<T> {
     fn get(&self, req: &GetRequest) -> Result<Option<Bytes>> {

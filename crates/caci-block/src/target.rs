@@ -8,7 +8,7 @@ use libublk::ctrl::{UblkCtrl, UblkCtrlBuilder};
 use libublk::io::{UblkDev, UblkQueue};
 use libublk::{BufDesc, UblkError, UblkFlags};
 
-use caci_store::BlobStore;
+use caci_store::{BlobStore, BlobStorePinned};
 use caci_store::GetRequest;
 
 use crate::blockptr::BlockPtr;
@@ -42,6 +42,10 @@ use caci_store::{Bytes, HasRequest, PutRequest, StoreRequest, hash};
 /// Shared state between all queue threads.
 struct SharedState {
     store: Box<dyn BlobStore + Send + Sync>,
+    /// Optional pinned store for zero-copy reads. If available, reads
+    /// go directly from the arena to the ublk buffer (one copy).
+    /// If not, reads go through `store.get()` (Bytes alloc + two copies).
+    pinned: Option<Box<dyn BlobStorePinned + Send + Sync>>,
     tree: Mutex<PatriciaTree>,
     block_size: u32,
 }
@@ -56,10 +60,12 @@ fn zero_block(size: usize) -> Vec<u8> {
 /// This blocks until the device is stopped (e.g., via Ctrl+C or `kill_dev`).
 pub fn run(
     store: Box<dyn BlobStore + Send + Sync>,
+    pinned: Option<Box<dyn BlobStorePinned + Send + Sync>>,
     config: CasBlockConfig,
 ) -> Result<(), UblkError> {
     let state = Arc::new(SharedState {
         store,
+        pinned,
         tree: Mutex::new(PatriciaTree::new()),
         block_size: config.block_size,
     });
@@ -195,7 +201,21 @@ fn handle_read(
                     .copy_from_slice(&zero[inner_off..inner_off + copy_len]);
             }
             Some(bp) => {
-                match state.store.get(&GetRequest::new(&bp.key)) {
+                // Try pinned path first (zero-alloc, single memcpy)
+                let req = GetRequest::new(&bp.key);
+                if let Some(pinned) = &state.pinned {
+                    match pinned.get_pinned(&req) {
+                        Ok(Some(lease)) => {
+                            buf_slice[buf_offset..buf_offset + copy_len]
+                                .copy_from_slice(&lease[inner_off..inner_off + copy_len]);
+                            buf_offset += copy_len;
+                            continue;
+                        }
+                        _ => {} // fall through to regular get
+                    }
+                }
+                // Regular path (Bytes alloc + copy)
+                match state.store.get(&req) {
                     Ok(Some(data)) => {
                         buf_slice[buf_offset..buf_offset + copy_len]
                             .copy_from_slice(&data[inner_off..inner_off + copy_len]);
@@ -250,15 +270,17 @@ fn handle_write(
         let (key, size) = if is_full_block {
             let slice = &buf_slice[buf_offset..buf_offset + copy_len];
             let key = hash(slice);
+            let put_req = PutRequest { key: &key, data: slice, hints: &[], verified: true };
             // Dedup: skip store if already in CAS
             if !state.store.has(&HasRequest::new(&key)).unwrap_or(false) {
-                match state.store.put(&PutRequest { key: &key, data: slice, hints: &[], verified: true }) {
-                    Ok(()) => {}
-                    Err(e) => {
-                        log::error!("block {block_num}: CAS store error: {e}");
-                        return -libc::EIO;
-                    }
+                if let Err(e) = state.store.put(&put_req) {
+                    log::error!("block {block_num}: CAS store error: {e}");
+                    return -libc::EIO;
                 }
+            }
+            // Also store in pinned slab for zero-copy reads
+            if let Some(pinned) = &state.pinned {
+                let _ = pinned.put(&put_req);
             }
             (key, copy_len as u32)
         } else {
@@ -274,13 +296,18 @@ fn handle_write(
             };
             full_block[inner_off..inner_end]
                 .copy_from_slice(&buf_slice[buf_offset..buf_offset + copy_len]);
-            match state.store.store(&StoreRequest::new(&full_block)) {
-                Ok(k) => (k, full_block.len() as u32),
+            let req = StoreRequest::new(&full_block);
+            let key = match state.store.store(&req) {
+                Ok(k) => k,
                 Err(e) => {
                     log::error!("block {block_num}: CAS store error: {e}");
                     return -libc::EIO;
                 }
+            };
+            if let Some(pinned) = &state.pinned {
+                let _ = pinned.put(&PutRequest { key: &key, data: &full_block, hints: &[], verified: true });
             }
+            (key, full_block.len() as u32)
         };
 
         new_entries.push((block_num, BlockPtr::new(key, generation, size)));

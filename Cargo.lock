@@ -345,6 +345,7 @@ dependencies = [
  "caci-store",
  "caci-store-file",
  "caci-store-mem",
+ "caci-store-slab",
  "caci-store-tiered",
  "ctrlc",
  "env_logger",
@@ -475,6 +476,15 @@ dependencies = [
  "rustls",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "caci-store-slab"
+version = "0.1.0"
+dependencies = [
+ "caci-store",
+ "libc",
+ "rustc-hash 2.1.2",
 ]
 
 [[package]]
