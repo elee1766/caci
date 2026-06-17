@@ -7,5 +7,9 @@ members = [
     "crates/caci-cli",
     "crates/caci-ffi",
     "crates/caci-block",
+    "crates/caci-import",
 ]
 resolver = "3"
+
+[profile.release]
+debug = 1

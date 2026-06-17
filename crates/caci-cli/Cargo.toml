@@ -16,6 +16,7 @@ caci-store-proxy = { path = "../store/proxy" }
 caci-store-tiered = { path = "../store/tiered" }
 caci-server = { path = "../caci-server" }
 caci-fs = { path = "../caci-fs" }
+caci-import = { path = "../caci-import" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

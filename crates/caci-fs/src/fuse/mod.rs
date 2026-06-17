@@ -58,9 +58,16 @@ pub struct CaciFs {
     snapshot_roots: Mutex<HashMap<u64, (String, Key)>>,
     chunk_size: usize,
     /// In-memory directory trees modified since last flush to CAS.
-    dirty_trees: Mutex<HashMap<u64, Vec<DirEntry>>>,
+    /// Dirty directory trees — modified since last flush to CAS.
+    /// Keyed by inode number, value is name → entry map for O(1) lookups.
+    dirty_trees: Mutex<HashMap<u64, HashMap<String, DirEntry>>>,
     /// Cached DirEntry for each known inode.
     ino_to_entry: Mutex<HashMap<u64, DirEntry>>,
+    /// Cached tree blobs: ino → parsed directory entries.
+    /// Avoids re-reading + deserializing tree blobs from CAS on every
+    /// LOOKUP and readdir continuation. CAS data is immutable so this
+    /// cache never needs invalidation (only dirty trees override it).
+    tree_cache: Mutex<HashMap<u64, HashMap<String, DirEntry>>>,
     /// Whether to expose the virtual `.snapshots` directory in the root.
     /// Defaults to false; enable with `--snapshots-dir` on mount.
     show_snapshots: bool,
@@ -88,6 +95,7 @@ impl CaciFs {
             chunk_size,
             dirty_trees: Mutex::new(HashMap::new()),
             ino_to_entry: Mutex::new(HashMap::new()),
+            tree_cache: Mutex::new(HashMap::new()),
             show_snapshots,
         }
     }
@@ -274,7 +282,7 @@ impl CaciFs {
         })
     }
 
-    fn load_tree_entries_from_cas(&self, tree_key: &Key) -> Result<Vec<DirEntry>, i32> {
+    fn load_tree_entries_from_cas(&self, tree_key: &Key) -> Result<HashMap<String, DirEntry>, i32> {
         let data = self
             .store
             .get(&GetRequest::new(tree_key))
@@ -283,46 +291,50 @@ impl CaciFs {
                 libc::EIO
             })?
             .ok_or(libc::ENOENT)?;
-        tree::read_tree_entries(&data).map_err(|e| {
+        let entries_vec = tree::read_tree_entries(&data).map_err(|e| {
             error!("bad tree: {e}");
             libc::EIO
-        })
+        })?;
+        Ok(entries_vec.into_iter().map(|e| (e.name.clone(), e)).collect())
     }
 
-    fn read_tree_entries_for_ino(&self, ino: u64) -> Result<Vec<DirEntry>, i32> {
+    /// Read directory entries for an ino, checking caches in order:
+    /// 1. dirty_trees (in-memory modifications)
+    /// 2. tree_cache (previously loaded from CAS)
+    /// 3. CAS (cold read, result cached in tree_cache)
+    fn read_tree_entries_for_ino(&self, ino: u64) -> Result<HashMap<String, DirEntry>, i32> {
         if let Some(entries) = self.dirty_trees.lock().get(&ino) {
             return Ok(entries.clone());
         }
+        // Check tree cache
+        if let Some(entries) = self.tree_cache.lock().get(&ino) {
+            return Ok(entries.clone());
+        }
         let tree_key = self.dir_tree_key(ino)?;
-        self.load_tree_entries_from_cas(&tree_key)
+        let entries = self.load_tree_entries_from_cas(&tree_key)?;
+        // Cache for future lookups
+        self.tree_cache.lock().insert(ino, entries.clone());
+        Ok(entries)
     }
 
+    /// Look up a single entry by name in a directory, using caches.
     fn lookup_entry_for_ino(&self, dir_ino: u64, name: &str) -> Result<DirEntry, i32> {
         if let Some(entries) = self.dirty_trees.lock().get(&dir_ino) {
-            return entries
-                .iter()
-                .find(|e| e.name == name)
-                .cloned()
-                .ok_or(libc::ENOENT);
+            return entries.get(name).cloned().ok_or(libc::ENOENT);
         }
+        // Check tree cache
+        {
+            let cache = self.tree_cache.lock();
+            if let Some(entries) = cache.get(&dir_ino) {
+                return entries.get(name).cloned().ok_or(libc::ENOENT);
+            }
+        }
+        // Cold path: load from CAS and cache the full tree
         let tree_key = self.dir_tree_key(dir_ino)?;
-        let data = self
-            .store
-            .get(&GetRequest::new(&tree_key))
-            .map_err(|e| {
-                error!("store get: {e}");
-                libc::EIO
-            })?
-            .ok_or(libc::ENOENT)?;
-        let tree_fb = tree::read_tree(&data).map_err(|e| {
-            error!("read_tree: {e}");
-            libc::EIO
-        })?;
-        let entry = tree::lookup_entry(&tree_fb, name).map_err(|_| libc::ENOENT)?;
-        tree::dir_entry_from_fb(&entry).map_err(|e| {
-            error!("bad tree entry: {e}");
-            libc::EIO
-        })
+        let entries = self.load_tree_entries_from_cas(&tree_key)?;
+        let result = entries.get(name).cloned().ok_or(libc::ENOENT);
+        self.tree_cache.lock().insert(dir_ino, entries);
+        result
     }
 
     fn store_file_data(&self, data: &[u8]) -> Result<(schema::DataRef, Key), i32> {
@@ -401,18 +413,12 @@ impl CaciFs {
         };
         match new_entry {
             None => {
-                let before_len = entries.len();
-                entries.retain(|e| e.name != name);
-                if entries.len() == before_len {
+                if entries.remove(name).is_none() {
                     return Err(libc::ENOENT);
                 }
             }
             Some(entry) => {
-                if let Some(existing) = entries.iter_mut().find(|e| e.name == name) {
-                    *existing = entry;
-                } else {
-                    entries.push(entry);
-                }
+                entries.insert(name.to_string(), entry);
             }
         }
         Ok(())
@@ -438,11 +444,11 @@ impl CaciFs {
             dirty.insert(parent_ino, loaded);
             dirty.get_mut(&parent_ino).expect("just inserted")
         };
-        if let Some(existing) = entries.iter_mut().find(|e| e.name == name) {
+        if let Some(existing) = entries.get_mut(name) {
             existing.inode_key = key;
             existing.file_type = file_type;
         } else {
-            entries.push(DirEntry {
+            entries.insert(name.to_string(), DirEntry {
                 name: name.to_string(),
                 file_type,
                 mode: 0,
@@ -499,12 +505,14 @@ impl CaciFs {
             });
 
             for ino in todo {
-                let mut entries = match working_trees.remove(&ino) {
+                let entries_map = match working_trees.remove(&ino) {
                     Some(e) => e,
                     None => continue,
                 };
+                // Convert HashMap to Vec for build_tree
+                let mut entries_vec: Vec<DirEntry> = entries_map.into_values().collect();
                 let tree_key =
-                    tree::build_tree(&self.store, &mut entries).map_err(|e| {
+                    tree::build_tree(&self.store, &mut entries_vec).map_err(|e| {
                         error!("flush build_tree: {e}");
                         libc::EIO
                     })?;
@@ -535,13 +543,13 @@ impl CaciFs {
                         working_trees.insert(parent_ino, loaded);
                         working_trees.get_mut(&parent_ino).expect("just inserted")
                     };
-                    if let Some(e) = parent_entries.iter_mut().find(|e| e.name == entry_name) {
+                    if let Some(e) = parent_entries.get_mut(&entry_name) {
                         e.data_key = tree_key;
                     } else {
                         if let Some(cached) = self.cached_entry(ino) {
                             let mut new_entry = cached.clone();
                             new_entry.data_key = tree_key;
-                            parent_entries.push(new_entry);
+                            parent_entries.insert(entry_name.clone(), new_entry);
                         } else {
                             error!(
                                 "flush: parent entry '{}' not found in parent ino {} and no cache",
@@ -560,7 +568,8 @@ impl CaciFs {
                 libc::EIO
             })?;
         } else if working_trees.contains_key(&ROOT_INO) {
-            let mut entries = working_trees.remove(&ROOT_INO).expect("just checked contains_key");
+            let entries_map = working_trees.remove(&ROOT_INO).expect("just checked contains_key");
+            let mut entries: Vec<DirEntry> = entries_map.into_values().collect();
             let tree_key = tree::build_tree(&self.store, &mut entries).map_err(|e| {
                 error!("flush build root tree: {e}");
                 libc::EIO
@@ -569,6 +578,14 @@ impl CaciFs {
                 error!("flush set_head: {e}");
                 libc::EIO
             })?;
+        }
+
+        // Invalidate tree cache for all flushed inos — their tree keys changed
+        {
+            let mut cache = self.tree_cache.lock();
+            for &ino in &processed {
+                cache.remove(&ino);
+            }
         }
 
         Ok(())
@@ -696,7 +713,7 @@ impl CaciFs {
         symlink_target: Option<&str>,
     ) -> Result<(Key, u64, FileAttr), i32> {
         let entries = self.read_tree_entries_for_ino(parent)?;
-        if entries.iter().any(|e| e.name == name) {
+        if entries.contains_key(name) {
             return Err(libc::EEXIST);
         }
         let now = now_ns();
@@ -968,7 +985,9 @@ impl Filesystem for CaciFs {
             | fuser::InitFlags::FUSE_READDIRPLUS_AUTO             // auto readdirplus
             | fuser::InitFlags::FUSE_PARALLEL_DIROPS              // parallel directory ops
             | fuser::InitFlags::FUSE_CACHE_SYMLINKS               // cache readlink results
-            | fuser::InitFlags::FUSE_AUTO_INVAL_DATA              // auto-invalidate cached data
+            // NOTE: no FUSE_AUTO_INVAL_DATA — CAS data is immutable,
+            // so we never need the kernel to auto-invalidate page cache.
+            // Removing this avoids unnecessary GETATTR calls to check sizes.
             | fuser::InitFlags::FUSE_NO_OPENDIR_SUPPORT;          // skip opendir/releasedir roundtrips
 
         // Try to enable passthrough first. If it works, we need open() calls
@@ -1126,6 +1145,42 @@ impl Filesystem for CaciFs {
             return;
         }
 
+        // Fast path: mtime-only update with cached entry — no CAS read, minimal locking.
+        // This is the hot path during tar extract (utimensat on every file).
+        let is_mtime_only = mtime.is_some() && mode.is_none() && uid.is_none()
+            && gid.is_none() && size.is_none();
+
+        if is_mtime_only {
+            if let Some(mut cached) = self.cached_entry(ino) {
+                let new_mtime = match mtime.unwrap() {
+                    TimeOrNow::SpecificTime(t) => {
+                        t.duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or(Duration::ZERO)
+                            .as_nanos() as u64
+                    }
+                    TimeOrNow::Now => now_ns(),
+                };
+                cached.mtime_ns = new_mtime;
+                self.cache_entry(ino, &cached);
+
+                // Update dirty tree entry if parent is dirty
+                if let Some((parent_ino, _)) = self.ino_parent.lock().get(&ino) {
+                    let parent_ino = *parent_ino;
+                    let mut dirty = self.dirty_trees.lock();
+                    if let Some(entries) = dirty.get_mut(&parent_ino) {
+                        if let Some(e) = entries.get_mut(&cached.name) {
+                            e.mtime_ns = new_mtime;
+                        }
+                    }
+                }
+
+                let attr = entry_to_attr(ino, &cached);
+                reply.attr(&TTL, &attr);
+                return;
+            }
+        }
+
+        // Full path: read from cache or CAS, rebuild entry.
         let cached = self.cached_entry(ino);
         let now_ns_val = now_ns();
 
@@ -1227,8 +1282,8 @@ impl Filesystem for CaciFs {
             // Only update if the entry still exists (may have been unlinked)
             let still_exists = self.dirty_trees.lock()
                 .get(&parent_ino)
-                .map(|entries| entries.iter().any(|e| e.name == *entry_name))
-                .unwrap_or(true); // if not in dirty tree, assume it exists in CAS
+                .map(|entries| entries.contains_key(entry_name.as_str()))
+                .unwrap_or(true);
             if still_exists {
                 if let Err(e) = self.update_entry_full(parent_ino, entry_name, Some(updated.clone())) {
                     reply.error(errno(e));
@@ -1327,7 +1382,7 @@ impl Filesystem for CaciFs {
             ));
         }
         let is_snap = self.is_snapshot_ino(ino);
-        for e in &entries {
+        for e in entries.values() {
             let ref_key = if e.inode_key != ZERO_KEY {
                 e.inode_key
             } else {
@@ -1396,7 +1451,7 @@ impl Filesystem for CaciFs {
         }
 
         let is_snap = self.is_snapshot_ino(ino);
-        for e in &entries {
+        for e in entries.values() {
             let ref_key = if e.inode_key != ZERO_KEY { e.inode_key } else { e.data_key };
             let child_ino = if is_snap {
                 key_to_ino(&ref_key) | SNAPSHOT_INO_FLAG

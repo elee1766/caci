@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use mimalloc::MiMalloc;
@@ -46,6 +47,25 @@ enum Command {
     Snapshot {
         #[command(subcommand)]
         command: SnapshotCommand,
+    },
+
+    /// Import an archive or OCI image into the store
+    Import {
+        store_dir: String,
+        /// Archive file (.tar, .tar.gz, .tar.xz, .tar.zst) or OCI image reference
+        source: String,
+        /// Source type: auto, archive, oci (default: auto-detect)
+        #[arg(long, default_value = "auto")]
+        source_type: String,
+        /// Strip leading path components from archive entries
+        #[arg(long, default_value_t = 0)]
+        strip_components: usize,
+        /// Prefix to prepend to all imported paths
+        #[arg(long, default_value = "")]
+        prefix: String,
+        /// Allow insecure (HTTP) OCI registries
+        #[arg(long)]
+        insecure: bool,
     },
 
     /// Print the default configuration
@@ -153,6 +173,65 @@ fn main() -> anyhow::Result<()> {
 
             let passthrough = config.build_passthrough_store(Path::new(store_dir))?;
             caci_fs::mount(store, passthrough, None, meta, &mount_point, chunk_size, root_key, snapshots_dir)?;
+        }
+
+        Command::Import {
+            ref store_dir,
+            ref source,
+            ref source_type,
+            strip_components,
+            ref prefix,
+            insecure,
+        } => {
+            let config = load_config(&cli.config, store_dir)?;
+            let (store, meta) = open_store(&config, store_dir)?;
+            let chunk_size = config.mount.chunk_size;
+            let fs = caci_fs::CaciFilesystem::open(store, meta, chunk_size)?;
+
+            let is_oci = match source_type.as_str() {
+                "oci" => true,
+                "archive" => false,
+                _ => {
+                    // Auto-detect: if source looks like a file path, treat as archive
+                    let p = Path::new(source);
+                    !p.exists()
+                        && !source.ends_with(".tar")
+                        && !source.ends_with(".tar.gz")
+                        && !source.ends_with(".tgz")
+                        && !source.ends_with(".tar.xz")
+                        && !source.ends_with(".tar.zst")
+                }
+            };
+
+            let start = Instant::now();
+
+            let stats = if is_oci {
+                let opts = caci_import::oci::OciImportOptions {
+                    insecure,
+                    ..Default::default()
+                };
+                caci_import::oci::import_image(&fs, source, &opts)?
+            } else {
+                let opts = caci_import::archive::ArchiveImportOptions {
+                    strip_components,
+                    prefix: prefix.clone(),
+                    ..Default::default()
+                };
+                caci_import::archive::import_archive(&fs, Path::new(source), &opts)?
+            };
+
+            let flush_start = Instant::now();
+            fs.flush()?;
+            let flush_elapsed = flush_start.elapsed();
+            let total_elapsed = start.elapsed();
+
+            println!("Imported: {stats}");
+            println!(
+                "Time: {}ms total ({}ms import + {}ms flush)",
+                total_elapsed.as_millis(),
+                (total_elapsed - flush_elapsed).as_millis(),
+                flush_elapsed.as_millis(),
+            );
         }
 
         Command::Snapshot { command } => match command {

@@ -16,6 +16,12 @@ pub trait PackBackend: Send + Sync {
 
     /// Memory-map a sealed pack file for zero-syscall reads.
     fn mmap_pack(&self, pack_id: &str) -> io::Result<MmapPack>;
+
+    /// Called after a pack is sealed. Gives the backend a chance to push
+    /// the pack data to remote storage. Default is a no-op (local-only).
+    fn on_pack_sealed(&self, _pack_id: &str) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// A memory-mapped pack file. Reads are direct memory accesses — no syscalls.

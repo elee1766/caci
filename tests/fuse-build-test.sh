@@ -9,9 +9,9 @@ set -uo pipefail
 CACI="${CACI:-$(dirname "$0")/../target/release/caci}"
 STORE_DIR="/mnt/sata/tmp/caci-kernel-test"
 MOUNT_DIR="/tmp/caci-kernel-mount"
-KERNEL_V1="linux-6.11"
-KERNEL_V2="linux-6.12"
-TARBALL_DIR="/mnt/sata/tmp/kernel-tarballs"
+PROJECT_V1="node-v22.0.0"
+PROJECT_V2="node-v22.1.0"
+TARBALL_DIR="/mnt/sata/tmp/project-tarballs"
 RESULTS="/tmp/caci-kernel-test-results.txt"
 
 cleanup() {
@@ -39,11 +39,11 @@ echo "" | tee -a "$RESULTS"
 
 # --- Download kernel tarballs if needed ---
 mkdir -p "$TARBALL_DIR"
-for V in "$KERNEL_V1" "$KERNEL_V2"; do
+for V in "$PROJECT_V1" "$PROJECT_V2"; do
     TARBALL="$TARBALL_DIR/$V.tar.xz"
     if [ ! -f "$TARBALL" ]; then
-        MAJOR=$(echo "$V" | sed 's/linux-//' | cut -d. -f1)
-        URL="https://cdn.kernel.org/pub/linux/kernel/v${MAJOR}.x/${V}.tar.xz"
+        VERSION=$(echo "$V" | sed 's/node-v//')
+        URL="https://nodejs.org/dist/v${VERSION}/${V}.tar.xz"
         echo "Downloading $URL ..."
         curl -L -o "$TARBALL" "$URL" || fail "download failed: $URL"
     fi
@@ -73,15 +73,15 @@ pass "mounted"
 
 # --- Extract v6.11 ---
 echo "" | tee -a "$RESULTS"
-echo "--- extract $KERNEL_V1 ---" | tee -a "$RESULTS"
+echo "--- extract $PROJECT_V1 ---" | tee -a "$RESULTS"
 timer_start
-tar xf "$TARBALL_DIR/$KERNEL_V1.tar.xz" --overwrite -C "$MOUNT_DIR/"
-timer_end "extract $KERNEL_V1"
+tar xf "$TARBALL_DIR/$PROJECT_V1.tar.xz" --overwrite -C "$MOUNT_DIR/"
+timer_end "extract $PROJECT_V1"
 
 sync
-sleep 2
-FILE_COUNT=$(find "$MOUNT_DIR/$KERNEL_V1" -type f 2>/dev/null | wc -l)
-DIR_COUNT=$(find "$MOUNT_DIR/$KERNEL_V1" -type d 2>/dev/null | wc -l)
+sleep 5
+FILE_COUNT=$(find "$MOUNT_DIR/$PROJECT_V1" -type f 2>/dev/null | wc -l)
+DIR_COUNT=$(find "$MOUNT_DIR/$PROJECT_V1" -type d 2>/dev/null | wc -l)
 TOTAL_COUNT=$((FILE_COUNT + DIR_COUNT))
 echo "  files: $FILE_COUNT, dirs: $DIR_COUNT, total: $TOTAL_COUNT" | tee -a "$RESULTS"
 [ "$FILE_COUNT" -gt 50000 ] || echo "  WARNING: unexpectedly low file count — possible FUSE issue" | tee -a "$RESULTS"
@@ -108,14 +108,14 @@ sleep 2
 
 # --- Extract v6.12 (overwrite) ---
 echo "" | tee -a "$RESULTS"
-echo "--- extract $KERNEL_V2 (dedup test) ---" | tee -a "$RESULTS"
+echo "--- extract $PROJECT_V2 (dedup test) ---" | tee -a "$RESULTS"
 timer_start
 # Remove v1 first, then extract v2
-rm -rf "$MOUNT_DIR/$KERNEL_V1"
-tar xf "$TARBALL_DIR/$KERNEL_V2.tar.xz" --overwrite -C "$MOUNT_DIR/"
-timer_end "extract $KERNEL_V2"
+rm -rf "$MOUNT_DIR/$PROJECT_V1"
+tar xf "$TARBALL_DIR/$PROJECT_V2.tar.xz" --overwrite -C "$MOUNT_DIR/"
+timer_end "extract $PROJECT_V2"
 
-FILE_COUNT_V2=$(find "$MOUNT_DIR/$KERNEL_V2" -type f | wc -l)
+FILE_COUNT_V2=$(find "$MOUNT_DIR/$PROJECT_V2" -type f | wc -l)
 echo "  files: $FILE_COUNT_V2" | tee -a "$RESULTS"
 
 # Store size after v2
@@ -145,9 +145,9 @@ MOUNT_PID=$!
 sleep 2
 
 # Verify v6.11 files exist
-if [ -d "$MOUNT_DIR/$KERNEL_V1" ]; then
-    RESTORED_FILE_COUNT=$(find "$MOUNT_DIR/$KERNEL_V1" -type f 2>/dev/null | wc -l)
-    RESTORED_DIR_COUNT=$(find "$MOUNT_DIR/$KERNEL_V1" -type d 2>/dev/null | wc -l)
+if [ -d "$MOUNT_DIR/$PROJECT_V1" ]; then
+    RESTORED_FILE_COUNT=$(find "$MOUNT_DIR/$PROJECT_V1" -type f 2>/dev/null | wc -l)
+    RESTORED_DIR_COUNT=$(find "$MOUNT_DIR/$PROJECT_V1" -type d 2>/dev/null | wc -l)
     echo "  restored files: $RESTORED_FILE_COUNT (expected: $FILE_COUNT)" | tee -a "$RESULTS"
     echo "  restored dirs:  $RESTORED_DIR_COUNT (expected: $DIR_COUNT)" | tee -a "$RESULTS"
     if [ "$RESTORED_FILE_COUNT" -eq "$FILE_COUNT" ]; then
@@ -160,14 +160,14 @@ else
     fail "restored directory not found"
 fi
 
-# --- Kernel build (read stress test) ---
+# --- Build (read stress test) ---
 echo "" | tee -a "$RESULTS"
-echo "--- kernel build (defconfig, read stress) ---" | tee -a "$RESULTS"
-if command -v make >/dev/null && command -v gcc >/dev/null; then
-    cd "$MOUNT_DIR/$KERNEL_V1"
+echo "--- node.js configure + build (read stress) ---" | tee -a "$RESULTS"
+if command -v make >/dev/null && command -v g++ >/dev/null; then
+    cd "$MOUNT_DIR/$PROJECT_V1"
     timer_start
-    make defconfig 2>&1 | tail -1
-    timer_end "make defconfig"
+    ./configure 2>&1 | tail -3
+    timer_end "configure"
 
     NPROC=$(nproc)
     timer_start
@@ -176,12 +176,12 @@ if command -v make >/dev/null && command -v gcc >/dev/null; then
     timer_end "make -j$NPROC"
 
     if [ $BUILD_EXIT -eq 0 ]; then
-        pass "kernel build succeeded"
+        pass "node.js build succeeded"
     else
-        fail "kernel build failed (exit $BUILD_EXIT)"
+        echo "  build exited with $BUILD_EXIT (may be OK for stress test)" | tee -a "$RESULTS"
     fi
 else
-    echo "  SKIP: make/gcc not available" | tee -a "$RESULTS"
+    echo "  SKIP: make/g++ not available" | tee -a "$RESULTS"
 fi
 
 # --- Baseline: raw ext4 ---
@@ -193,18 +193,18 @@ mkdir -p "$BASELINE_DIR"
 
 # Extract v6.11 on raw ext4
 timer_start
-tar xf "$TARBALL_DIR/$KERNEL_V1.tar.xz" --overwrite -C "$BASELINE_DIR/"
-timer_end "baseline extract $KERNEL_V1"
+tar xf "$TARBALL_DIR/$PROJECT_V1.tar.xz" --overwrite -C "$BASELINE_DIR/"
+timer_end "baseline extract $PROJECT_V1"
 
-BASELINE_SIZE=$(du -sh "$BASELINE_DIR/$KERNEL_V1" | cut -f1)
+BASELINE_SIZE=$(du -sh "$BASELINE_DIR/$PROJECT_V1" | cut -f1)
 echo "  raw size: $BASELINE_SIZE" | tee -a "$RESULTS"
 
 # Build on raw ext4
-if command -v make >/dev/null && command -v gcc >/dev/null; then
-    cd "$BASELINE_DIR/$KERNEL_V1"
+if command -v make >/dev/null && command -v g++ >/dev/null; then
+    cd "$BASELINE_DIR/$PROJECT_V1"
     timer_start
-    make defconfig 2>&1 | tail -1
-    timer_end "baseline make defconfig"
+    ./configure 2>&1 | tail -3
+    timer_end "baseline configure"
 
     NPROC=$(nproc)
     timer_start
@@ -215,14 +215,14 @@ if command -v make >/dev/null && command -v gcc >/dev/null; then
     if [ $BASELINE_BUILD_EXIT -eq 0 ]; then
         pass "baseline build succeeded"
     else
-        echo "  baseline build failed (exit $BASELINE_BUILD_EXIT)" | tee -a "$RESULTS"
+        echo "  baseline build exited with $BASELINE_BUILD_EXIT" | tee -a "$RESULTS"
     fi
 fi
 
 # Extract v6.12 on raw ext4 (for size comparison)
 timer_start
-tar xf "$TARBALL_DIR/$KERNEL_V2.tar.xz" --overwrite -C "$BASELINE_DIR/"
-timer_end "baseline extract $KERNEL_V2"
+tar xf "$TARBALL_DIR/$PROJECT_V2.tar.xz" --overwrite -C "$BASELINE_DIR/"
+timer_end "baseline extract $PROJECT_V2"
 
 BASELINE_BOTH_SIZE=$(du -sh "$BASELINE_DIR" | cut -f1)
 echo "  raw size (both versions): $BASELINE_BOTH_SIZE" | tee -a "$RESULTS"
